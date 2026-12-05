@@ -1,6 +1,13 @@
+import asyncio
+import json
 import os
+import re
+import time
 from datetime import timedelta
 from typing import Optional
+from urllib.parse import urlparse
+
+import aiohttp
 
 import discord
 from discord import app_commands
@@ -118,7 +125,10 @@ class ProductView(discord.ui.View):
 # ---------- Bot ----------
 class Bot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!", intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.members = True
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
         self.add_view(TicketView())
@@ -528,6 +538,493 @@ async def unlock(interaction: discord.Interaction):
 async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
     await interaction.channel.edit(slowmode_delay=seconds)
     await interaction.response.send_message(f"🐢 Slowmode set to {seconds}s.")
+
+
+# ---------- Send orders (owner only) ----------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STOCK_FILES = {
+    "Maxed": "stock/maxed.txt",
+    "Pay To Win": "stock/paytowin.txt",
+    "Custom": "stock/custom.txt",
+}
+STOCK_LOCK = asyncio.Lock()
+
+
+def owner_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        return interaction.user.id == interaction.guild.owner_id
+
+    return app_commands.check(predicate)
+
+
+def read_stock(path: str) -> list:
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f if ":" in line]
+
+
+def write_stock(path: str, lines: list):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + ("\n" if lines else ""))
+
+
+@bot.tree.command(name="send", description="Send an order to a buyer's DMs (owner only)")
+@app_commands.describe(
+    member="Who bought it",
+    amount="How many accounts to send",
+    category="Which type of account",
+)
+@app_commands.choices(category=[app_commands.Choice(name=n, value=n) for n in STOCK_FILES])
+@owner_only()
+async def send(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: app_commands.Range[int, 1, 50],
+    category: app_commands.Choice[str],
+):
+    await interaction.response.defer(ephemeral=True)
+    path = os.path.join(BASE_DIR, STOCK_FILES[category.value])
+
+    async with STOCK_LOCK:
+        stock = read_stock(path)
+        if len(stock) < amount:
+            return await interaction.followup.send(
+                f"Not enough stock. Only {len(stock)} left in {category.value}.", ephemeral=True
+            )
+        picked, remaining = stock[:amount], stock[amount:]
+
+        blocks = []
+        for i, line in enumerate(picked, 1):
+            username, password = line.split(":", 1)
+            blocks.append(f"**Account {i}**\nUsername: `{username}`\nPassword: `{password}`")
+        embed = discord.Embed(
+            title=f"🛍️ Your order: {amount}x {category.value}",
+            description="\n\n".join(blocks),
+            color=discord.Color.purple(),
+        )
+
+        try:
+            await member.send(
+                f"Hey {member.display_name}! 👋 Thank you so much for buying from "
+                f"{interaction.guild.name}, it genuinely means a lot. Here's your order:",
+                embed=embed,
+            )
+            await member.send(
+                "Please keep these to yourself and don't share them with anyone. "
+                "If you have any questions or something isn't working, just message me "
+                "or open a ticket in the server, I'm happy to help. Enjoy! 🙌"
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                f"I couldn't DM {member.mention}. Their DMs are closed, so nothing was sent "
+                "and your stock wasn't touched.",
+                ephemeral=True,
+            )
+
+        write_stock(path, remaining)
+
+    await interaction.followup.send(
+        f"✅ Sent {amount}x {category.value} to {member.mention}. {len(remaining)} left in stock.",
+        ephemeral=True,
+    )
+
+
+# ---------- Restock info ----------
+def find_channel(guild: discord.Guild, suffix: str) -> Optional[discord.TextChannel]:
+    """Finds a channel by the part after the ┃ (e.g. 'purchase')."""
+    for ch in guild.text_channels:
+        if ch.name.split("┃")[-1] == suffix:
+            return ch
+    return None
+
+
+@bot.tree.command(name="restock-info", description="Post the restock message with what's in stock")
+@app_commands.describe(
+    maxed="How many Maxed accounts",
+    custom="How many Custom accounts",
+    specific="How many Specific Animemon accounts",
+    pay_to_win="How many Pay To Win accounts",
+    ping_everyone="Ping @everyone",
+)
+@staff_only()
+async def restock_info(
+    interaction: discord.Interaction,
+    maxed: app_commands.Range[int, 0, 10000] = 0,
+    custom: app_commands.Range[int, 0, 10000] = 0,
+    specific: app_commands.Range[int, 0, 10000] = 0,
+    pay_to_win: app_commands.Range[int, 0, 10000] = 0,
+    ping_everyone: bool = False,
+):
+    channel = find_channel(interaction.guild, "restocks")
+    if not channel:
+        return await interaction.response.send_message(
+            "Restock channel not found. Run /setup-server first.", ephemeral=True
+        )
+    lines = []
+    if maxed:
+        lines.append(f"💎 **Maxed Accounts:** {maxed}")
+    if custom:
+        lines.append(f"🎨 **Custom Accounts:** {custom}")
+    if specific:
+        lines.append(f"🎯 **Specific Animemon Accounts:** {specific}")
+    if pay_to_win:
+        lines.append(f"💰 **Pay To Win Accounts:** {pay_to_win}")
+    if not lines:
+        return await interaction.response.send_message(
+            "Put at least one amount above 0.", ephemeral=True
+        )
+    purchase = find_channel(interaction.guild, "purchase")
+    where = purchase.mention if purchase else "the purchase channel"
+    embed = discord.Embed(
+        title="🔔 Restock!",
+        description=(
+            "**Wocks Shop is restocked, here's what's in stock!**\n\n"
+            + "\n".join(lines)
+            + f"\n\nOpen a ticket in {where} to order."
+        ),
+        color=discord.Color.green(),
+    )
+    await channel.send(
+        content="@everyone" if ping_everyone else None,
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+    )
+    await interaction.response.send_message(f"Restock posted in {channel.mention}", ephemeral=True)
+
+
+# ---------- Security ----------
+SECURITY_CHANNEL = "🔐┃security"
+MIN_ACCOUNT_AGE_DAYS = 5
+SECURITY_FILE = os.path.join(BASE_DIR, "security.json")
+
+ZERO_WIDTH = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+INVITE_RE = re.compile(
+    r"(?:discord\s*\.\s*gg|discord(?:app)?\s*\.\s*com\s*/\s*invite|discord\s*\.\s*me"
+    r"|dsc\s*\.\s*gg|invite\s*\.\s*gg)\s*/\s*[\w-]+",
+    re.I,
+)
+URL_RE = re.compile(
+    r"(?:https?://|www\.)\S+"
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|gg|io|xyz|ly|tv|app|link|ru|info|shop"
+    r"|store|site|online|dev|club|live|top)\b(?:/\S*)?",
+    re.I,
+)
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+IMAGE_HOSTS = (
+    "cdn.discordapp.com", "media.discordapp.net", "tenor.com", "media.tenor.com",
+    "giphy.com", "media.giphy.com", "i.imgur.com",
+)
+
+
+def load_security() -> set:
+    try:
+        with open(SECURITY_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f).get("enabled", []))
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
+SECURITY_ENABLED = load_security()
+
+
+def save_security():
+    with open(SECURITY_FILE, "w", encoding="utf-8") as f:
+        json.dump({"enabled": list(SECURITY_ENABLED)}, f)
+
+
+def is_image_url(url: str) -> bool:
+    url = url.rstrip(").,!?>]").lower()
+    parsed = urlparse(url if "://" in url else "http://" + url)
+    host = parsed.hostname or ""
+    if parsed.path.endswith(IMAGE_EXT):
+        return True
+    return any(host == h or host.endswith("." + h) for h in IMAGE_HOSTS)
+
+
+def is_exempt(member: discord.Member) -> bool:
+    if member.bot or member.id == member.guild.owner_id:
+        return True
+    if member.guild_permissions.administrator:
+        return True
+    staff = discord.utils.get(member.guild.roles, name=STAFF_ROLE)
+    return staff is not None and staff in member.roles
+
+
+def image_urls(message: discord.Message, content: str) -> list:
+    urls = []
+    for a in message.attachments:
+        if (a.content_type or "").startswith("image/") or a.filename.lower().endswith(IMAGE_EXT):
+            urls.append(a.url)
+    for m in URL_RE.finditer(content):
+        u = m.group(0).rstrip(").,!?>]")
+        if u.lower().startswith("http") and urlparse(u).path.lower().endswith(IMAGE_EXT):
+            urls.append(u)
+    return urls[:4]
+
+
+async def image_flag(url: str) -> Optional[str]:
+    """Checks an image with OpenAI's free moderation endpoint. Returns a label if it's not ok."""
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        return None
+    body = {
+        "model": "omni-moderation-latest",
+        "input": [{"type": "image_url", "image_url": {"url": url}}],
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.openai.com/v1/moderations",
+                headers={"Authorization": f"Bearer {key}"},
+                json=body,
+            ) as resp:
+                if resp.status != 200:
+                    print("Image scan failed:", resp.status, await resp.text())
+                    return None
+                data = await resp.json()
+    except Exception as e:
+        print("Image scan error:", e)
+        return None
+    cats = data["results"][0]["categories"]
+    if cats.get("sexual"):
+        return "sexual / nude content"
+    if cats.get("violence/graphic"):
+        return "graphic violence"
+    return None
+
+
+async def security_log(guild, action, member, reason, channel=None, detail=None):
+    ch = find_channel(guild, "security")
+    if not ch:
+        print("Security log:", action, member, reason)
+        return
+    embed = discord.Embed(
+        title="🔐 Security", color=discord.Color.red(), timestamp=discord.utils.utcnow()
+    )
+    embed.add_field(name="Action", value=action, inline=False)
+    embed.add_field(name="User", value=f"{member.mention} (`{member}` | `{member.id}`)", inline=False)
+    embed.add_field(name="Reason", value=reason, inline=False)
+    if channel:
+        embed.add_field(name="Channel", value=channel.mention, inline=False)
+    if detail:
+        embed.add_field(name="Details", value=detail.replace("`", "'")[:900], inline=False)
+    await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def kick_member(member: discord.Member, reason: str) -> str:
+    """Kicks a member and returns what happened, for the log."""
+    guild = member.guild
+    if not guild.me.guild_permissions.kick_members or member.top_role >= guild.me.top_role:
+        return "FAILED to kick (move the bot's role above theirs and give it Kick Members)"
+    try:
+        await member.send(f"You were kicked from **{guild.name}**.\nReason: {reason}")
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    try:
+        await member.kick(reason=f"Security: {reason}")
+        return "Kicked"
+    except discord.HTTPException as e:
+        return f"FAILED to kick ({e})"
+
+
+async def enforce(message: discord.Message, reason: str, detail: str):
+    parts = []
+    try:
+        await message.delete()
+        parts.append("Deleted message")
+    except discord.HTTPException:
+        pass
+    parts.append(await kick_member(message.author, reason))
+    await security_log(
+        message.guild, " + ".join(parts), message.author, reason, message.channel, detail
+    )
+
+
+async def security_check(message: discord.Message) -> bool:
+    """Returns True if the message broke a rule and was handled."""
+    if message.guild is None or message.guild.id not in SECURITY_ENABLED:
+        return False
+    member = message.author
+    if not isinstance(member, discord.Member) or is_exempt(member):
+        return False
+
+    content = ZERO_WIDTH.sub("", message.content or "")
+    in_ticket = (getattr(message.channel, "topic", None) or "").startswith("ticket:")
+
+    if INVITE_RE.search(content):
+        await enforce(message, "Sent a Discord invite", content)
+        return True
+
+    for url in image_urls(message, content):
+        flag = await image_flag(url)
+        if flag:
+            await enforce(message, f"Sent an inappropriate image ({flag})", "Image removed")
+            return True
+
+    if not in_ticket:
+        for m in URL_RE.finditer(content):
+            if not is_image_url(m.group(0)):
+                await enforce(message, "Sent a link", content)
+                return True
+    return False
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    if member.guild.id not in SECURITY_ENABLED or member.bot:
+        return
+    age = discord.utils.utcnow() - member.created_at
+    if age < timedelta(days=MIN_ACCOUNT_AGE_DAYS):
+        days = age.total_seconds() / 86400
+        reason = f"Your account must be at least {MIN_ACCOUNT_AGE_DAYS} days old to join. Come back once it is!"
+        result = await kick_member(member, reason)
+        await security_log(
+            member.guild, result, member,
+            f"Account too new (minimum is {MIN_ACCOUNT_AGE_DAYS} days)",
+            detail=f"Account age: {days:.1f} days",
+        )
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message):
+    if before.content != after.content:
+        await security_check(after)
+
+
+@bot.tree.command(name="security", description="Turn server security on or off")
+@app_commands.describe(enabled="True to turn security on, false to turn it off")
+@app_commands.checks.has_permissions(administrator=True)
+async def security(interaction: discord.Interaction, enabled: bool = True):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+
+    if not enabled:
+        SECURITY_ENABLED.discard(guild.id)
+        save_security()
+        ch = find_channel(guild, "security")
+        if ch:
+            await ch.send(f"🔓 Security turned **off** by {interaction.user.mention}.",
+                          allowed_mentions=discord.AllowedMentions.none())
+        return await interaction.followup.send("🔓 Security is OFF.", ephemeral=True)
+
+    channel = find_channel(guild, "security")
+    if not channel:
+        staff = discord.utils.get(guild.roles, name=STAFF_ROLE)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, embed_links=True
+            ),
+        }
+        if staff:
+            overwrites[staff] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=False, read_message_history=True
+            )
+        category = next((c for c in guild.categories if c.name.endswith("STAFF")), None)
+        channel = await guild.create_text_channel(
+            SECURITY_CHANNEL, category=category, overwrites=overwrites, topic="Security logs"
+        )
+
+    SECURITY_ENABLED.add(guild.id)
+    save_security()
+    await channel.send(
+        embed=discord.Embed(
+            title="🔐 Security is ON",
+            description=(
+                f"Turned on by {interaction.user.mention}.\n\n"
+                "• Links (except images/GIFs) = kick\n"
+                "• Discord invites = kick\n"
+                "• Inappropriate images = kick\n"
+                f"• Accounts under {MIN_ACCOUNT_AGE_DAYS} days old = kick on join\n\n"
+                "Staff and admins are exempt. Every action is logged here."
+            ),
+            color=discord.Color.green(),
+        ),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    msg = f"✅ Security is ON. Logs go to {channel.mention}."
+    if not os.getenv("OPENAI_API_KEY"):
+        msg += "\n⚠️ Image scanning is OFF until you add the OPENAI_API_KEY variable on your host."
+    await interaction.followup.send(msg, ephemeral=True)
+
+
+# ---------- Question answering ----------
+FAQ_COOLDOWN = {}
+
+
+def faq_topic(text: str) -> Optional[str]:
+    t = text.lower().strip()
+    if not t or len(t) > 200:
+        return None
+    question = "?" in t or re.match(
+        r"^(how|where|what|when|can|could|do|does|is|are|will|who|which)\b", t
+    )
+    if (
+        re.search(r"\b(how|where|can i|could i|want to|wanna|need to|trying to|i want|i need|looking to|ready to)\b.*\b(buy|purchase|order)\b", t)
+        or re.search(r"\b(how|where)\b.*\b(get|buy|purchase|order)\b.*\b(account|accounts|animemon)\b", t)
+    ):
+        return "buy"
+    if question and re.search(r"\b(how much|price|prices|pricing|cost|costs)\b", t):
+        return "price"
+    if question and re.search(r"\b(in stock|stock|restock|restocks|available|availability)\b", t):
+        return "stock"
+    if question and re.search(r"\b(legit|trusted|trustworthy|scam|scammer|vouch|vouches|proof)\b", t):
+        return "legit"
+    if question and re.search(r"\b(pay|payment|payments|paypal|cashapp|cash app|crypto|methods?)\b", t):
+        return "payment"
+    return None
+
+
+async def faq_reply(message: discord.Message):
+    if (getattr(message.channel, "topic", None) or "").startswith("ticket:"):
+        return
+    topic = faq_topic(message.content or "")
+    if not topic:
+        return
+    now = time.monotonic()
+    if now - FAQ_COOLDOWN.get(message.author.id, 0) < 60:
+        return
+    FAQ_COOLDOWN[message.author.id] = now
+
+    g = message.guild
+    def ch(suffix, fallback):
+        c = find_channel(g, suffix)
+        return c.mention if c else fallback
+
+    purchase = ch("purchase", "the purchase channel")
+    pricing = ch("pricing", "the pricing channel")
+    restocks = ch("restocks", "the restocks channel")
+    vouches = ch("vouches", "the vouches channel")
+    ticket = ch("create-ticket", "the ticket channel")
+
+    answers = {
+        "buy": (
+            "Hey! Here's how to buy an Animemon account:\n"
+            f"1. Check the prices in {pricing}\n"
+            f"2. Go to {purchase} and pick what you want from the dropdown\n"
+            "3. A private ticket opens with staff, tell them what you're after\n"
+            "4. Pay how staff tells you\n"
+            "5. Your account is sent straight to your DMs, so keep your DMs open 📩\n"
+            "Any questions, just ask!"
+        ),
+        "price": f"Prices are in {pricing}. When you're ready, head to {purchase} to order 🛍️",
+        "stock": f"You can see what's in stock in {restocks}. Want something? Open an order in {purchase}.",
+        "legit": f"You can check feedback from other buyers in {vouches}. Any questions, open a ticket in {ticket} and staff will help.",
+        "payment": f"Staff will go over the payment options with you in your ticket. Open one in {purchase} to get started.",
+    }
+    await message.reply(answers[topic], mention_author=False)
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or message.guild is None:
+        return
+    if await security_check(message):
+        return
+    await faq_reply(message)
 
 
 bot.run(TOKEN)
