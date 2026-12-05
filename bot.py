@@ -1,4 +1,7 @@
 import os
+from datetime import timedelta
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -287,6 +290,244 @@ async def setup_error(interaction: discord.Interaction, error):
         await interaction.followup.send(msg, ephemeral=True)
     else:
         await interaction.response.send_message(msg, ephemeral=True)
+
+
+# ---------- Helpers ----------
+RESTOCK_CHANNEL = "📦┃restocks"
+ANNOUNCE_CHANNEL = "📣┃announcements"
+
+
+def staff_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        staff = discord.utils.get(interaction.guild.roles, name=STAFF_ROLE)
+        return interaction.user.guild_permissions.administrator or (
+            staff is not None and staff in interaction.user.roles
+        )
+
+    return app_commands.check(predicate)
+
+
+def can_act_on(interaction: discord.Interaction, member: discord.Member) -> Optional[str]:
+    """Returns an error message if the action isn't allowed, else None."""
+    if member == interaction.user:
+        return "You can't do that to yourself."
+    if member == interaction.guild.owner:
+        return "You can't do that to the server owner."
+    if (
+        interaction.user != interaction.guild.owner
+        and member.top_role >= interaction.user.top_role
+    ):
+        return "That member's role is equal to or higher than yours."
+    if member.top_role >= interaction.guild.me.top_role:
+        return "That member's role is higher than the bot's. Move the bot's role up."
+    return None
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error):
+    if isinstance(error, (app_commands.CheckFailure, app_commands.MissingPermissions)):
+        msg = "You don't have permission to use this."
+    else:
+        msg = f"Something went wrong: {error}"
+        print(error)
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+# ---------- Store commands ----------
+@bot.tree.command(name="restock", description="Post a restock notification")
+@app_commands.describe(
+    product="Product type",
+    amount="How many are in stock",
+    animemon="Specific Animemon (optional)",
+    note="Extra note (optional)",
+    ping_everyone="Ping @everyone",
+)
+@app_commands.choices(product=[app_commands.Choice(name=n, value=n) for n in PRODUCTS])
+@staff_only()
+async def restock(
+    interaction: discord.Interaction,
+    product: app_commands.Choice[str],
+    amount: app_commands.Range[int, 1, 10000],
+    animemon: Optional[str] = None,
+    note: Optional[str] = None,
+    ping_everyone: bool = False,
+):
+    channel = discord.utils.get(interaction.guild.text_channels, name=RESTOCK_CHANNEL)
+    if not channel:
+        return await interaction.response.send_message(
+            "Restock channel not found. Run /setup-server first.", ephemeral=True
+        )
+    price = PRODUCTS[product.value][0]
+    embed = discord.Embed(title="📦 RESTOCK!", color=discord.Color.green())
+    embed.add_field(name="Product", value=product.value, inline=True)
+    embed.add_field(name="Price", value=price, inline=True)
+    embed.add_field(name="Amount", value=str(amount), inline=True)
+    if animemon:
+        embed.add_field(name="Animemon", value=animemon, inline=False)
+    if note:
+        embed.add_field(name="Note", value=note, inline=False)
+    embed.set_footer(text="Open a ticket in the purchase channel to order.")
+    await channel.send(
+        content="@everyone" if ping_everyone else None,
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+    )
+    await interaction.response.send_message(f"Restock posted in {channel.mention}", ephemeral=True)
+
+
+@bot.tree.command(name="announce", description="Post an announcement")
+@app_commands.describe(
+    title="Announcement title",
+    message="Message (use \\n for a new line)",
+    ping_everyone="Ping @everyone",
+)
+@staff_only()
+async def announce(
+    interaction: discord.Interaction,
+    title: str,
+    message: str,
+    ping_everyone: bool = False,
+):
+    channel = discord.utils.get(interaction.guild.text_channels, name=ANNOUNCE_CHANNEL)
+    if not channel:
+        return await interaction.response.send_message(
+            "Announcements channel not found. Run /setup-server first.", ephemeral=True
+        )
+    embed = discord.Embed(
+        title=f"📣 {title}",
+        description=message.replace("\\n", "\n"),
+        color=discord.Color.purple(),
+    )
+    await channel.send(
+        content="@everyone" if ping_everyone else None,
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+    )
+    await interaction.response.send_message(
+        f"Announcement posted in {channel.mention}", ephemeral=True
+    )
+
+
+@bot.tree.command(name="give-customer", description="Give a member the Customer role")
+@staff_only()
+async def give_customer(interaction: discord.Interaction, member: discord.Member):
+    role = discord.utils.get(interaction.guild.roles, name=CUSTOMER_ROLE)
+    if not role:
+        return await interaction.response.send_message("Customer role not found.", ephemeral=True)
+    await member.add_roles(role)
+    await interaction.response.send_message(
+        f"✅ {member.mention} is now a {CUSTOMER_ROLE}.", ephemeral=True
+    )
+
+
+@bot.tree.command(name="remove-customer", description="Remove the Customer role from a member")
+@staff_only()
+async def remove_customer(interaction: discord.Interaction, member: discord.Member):
+    role = discord.utils.get(interaction.guild.roles, name=CUSTOMER_ROLE)
+    if not role:
+        return await interaction.response.send_message("Customer role not found.", ephemeral=True)
+    await member.remove_roles(role)
+    await interaction.response.send_message(
+        f"✅ Removed {CUSTOMER_ROLE} from {member.mention}.", ephemeral=True
+    )
+
+
+# ---------- Moderation commands ----------
+@bot.tree.command(name="ban", description="Ban a member")
+@app_commands.describe(member="Member to ban", reason="Reason")
+@staff_only()
+async def ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
+    error = can_act_on(interaction, member)
+    if error:
+        return await interaction.response.send_message(error, ephemeral=True)
+    await member.ban(reason=f"{interaction.user}: {reason}")
+    await interaction.response.send_message(f"🔨 Banned {member} | {reason}")
+
+
+@bot.tree.command(name="unban", description="Unban a user by ID")
+@app_commands.describe(user_id="The user's ID", reason="Reason")
+@staff_only()
+async def unban(interaction: discord.Interaction, user_id: str, reason: str = "No reason given"):
+    try:
+        user = await bot.fetch_user(int(user_id))
+        await interaction.guild.unban(user, reason=f"{interaction.user}: {reason}")
+    except (ValueError, discord.NotFound):
+        return await interaction.response.send_message("User not found or not banned.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Unbanned {user} | {reason}")
+
+
+@bot.tree.command(name="kick", description="Kick a member")
+@app_commands.describe(member="Member to kick", reason="Reason")
+@staff_only()
+async def kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
+    error = can_act_on(interaction, member)
+    if error:
+        return await interaction.response.send_message(error, ephemeral=True)
+    await member.kick(reason=f"{interaction.user}: {reason}")
+    await interaction.response.send_message(f"👢 Kicked {member} | {reason}")
+
+
+@bot.tree.command(name="timeout", description="Timeout (mute) a member")
+@app_commands.describe(member="Member to timeout", minutes="Length in minutes", reason="Reason")
+@staff_only()
+async def timeout(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    minutes: app_commands.Range[int, 1, 40320],
+    reason: str = "No reason given",
+):
+    error = can_act_on(interaction, member)
+    if error:
+        return await interaction.response.send_message(error, ephemeral=True)
+    await member.timeout(timedelta(minutes=minutes), reason=f"{interaction.user}: {reason}")
+    await interaction.response.send_message(
+        f"🔇 Timed out {member} for {minutes} min | {reason}"
+    )
+
+
+@bot.tree.command(name="untimeout", description="Remove a timeout")
+@staff_only()
+async def untimeout(interaction: discord.Interaction, member: discord.Member):
+    await member.timeout(None)
+    await interaction.response.send_message(f"🔊 Removed timeout from {member}")
+
+
+@bot.tree.command(name="purge", description="Delete recent messages in this channel")
+@app_commands.describe(amount="Number of messages (1-100)")
+@staff_only()
+async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=amount)
+    await interaction.followup.send(f"🧹 Deleted {len(deleted)} messages.", ephemeral=True)
+
+
+@bot.tree.command(name="lock", description="Lock this channel")
+@staff_only()
+async def lock(interaction: discord.Interaction):
+    overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = False
+    await interaction.channel.set_permissions(interaction.guild.default_role, overwrite=overwrite)
+    await interaction.response.send_message("🔒 Channel locked.")
+
+
+@bot.tree.command(name="unlock", description="Unlock this channel")
+@staff_only()
+async def unlock(interaction: discord.Interaction):
+    overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = None
+    await interaction.channel.set_permissions(interaction.guild.default_role, overwrite=overwrite)
+    await interaction.response.send_message("🔓 Channel unlocked.")
+
+
+@bot.tree.command(name="slowmode", description="Set slowmode for this channel")
+@app_commands.describe(seconds="Seconds between messages (0 to turn off)")
+@staff_only()
+async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
+    await interaction.channel.edit(slowmode_delay=seconds)
+    await interaction.response.send_message(f"🐢 Slowmode set to {seconds}s.")
 
 
 bot.run(TOKEN)
