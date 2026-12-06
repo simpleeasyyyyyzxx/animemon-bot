@@ -15,6 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 STAFF_ROLE = "Staff"
 CUSTOMER_ROLE = "Customer"
@@ -26,6 +27,35 @@ PRODUCTS = {
     "Specific Animemon Account": ("$15", "Account with the Animemon you choose"),
     "Custom Order": ("Ask staff", "Tell us exactly what you want"),
 }
+PRODUCT_EMOJI = {"Maxed Account": "💎", "Specific Animemon Account": "🎯", "Custom Order": "🎨"}
+
+# ---------- Design ----------
+BRAND = discord.Color.from_rgb(172, 124, 255)
+DIVIDER = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
+BANNER_PATH = os.path.join(BASE_DIR, "banner.gif")  # upload banner.gif next to bot.py
+
+
+def banner_exists() -> bool:
+    return os.path.exists(BANNER_PATH)
+
+
+def styled(title=None, description=None, color=BRAND, banner=True) -> discord.Embed:
+    """Every public embed goes through here so they all share the same look."""
+    embed = discord.Embed(title=title, description=description, color=color)
+    if bot.user:
+        embed.set_author(name="wocks shop", icon_url=bot.user.display_avatar.url)
+    embed.set_footer(text="wocks shop • Animemon accounts")
+    if banner and banner_exists():
+        embed.set_image(url="attachment://banner.gif")
+    return embed
+
+
+def banner_kwargs(**kw) -> dict:
+    """Adds the animated banner file to a send() when the embed uses it."""
+    embed = kw.get("embed")
+    if embed is not None and embed.image.url == "attachment://banner.gif" and banner_exists():
+        kw["file"] = discord.File(BANNER_PATH, filename="banner.gif")
+    return kw
 
 
 # ---------- Tickets ----------
@@ -40,7 +70,7 @@ async def create_ticket(interaction: discord.Interaction, product: str):
             )
 
     staff = discord.utils.get(guild.roles, name=STAFF_ROLE)
-    category = discord.utils.get(guild.categories, name=TICKET_CATEGORY)
+    category = next((c for c in guild.categories if c.name.endswith("TICKETS")), None)
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -63,17 +93,21 @@ async def create_ticket(interaction: discord.Interaction, product: str):
         topic=f"ticket:{user.id}",
     )
 
-    embed = discord.Embed(
-        title="🎫 New Ticket",
-        description=(
-            f"Hey {user.mention}, staff will be with you shortly.\n\n"
-            f"**Order:** {product}\n"
-            "Please tell us what you want and how you'd like to pay."
-        ),
-        color=discord.Color.purple(),
+    embed = styled(
+        "🎫 New Ticket",
+        f"Hey {user.mention}, thanks for reaching out! Staff will be with you shortly.\n\n{DIVIDER}",
+    )
+    embed.add_field(name="🛍️ Order", value=product, inline=True)
+    embed.add_field(name="👤 Customer", value=user.mention, inline=True)
+    embed.add_field(
+        name="📝 What to send",
+        value="Tell us exactly what you want and how you'd like to pay.",
+        inline=False,
     )
     await channel.send(
-        content=(staff.mention if staff else None), embed=embed, view=CloseView()
+        **banner_kwargs(
+            content=(staff.mention if staff else None), embed=embed, view=CloseView()
+        )
     )
     await interaction.response.send_message(f"Ticket created: {channel.mention}", ephemeral=True)
 
@@ -115,7 +149,12 @@ class ProductView(discord.ui.View):
         custom_id="buy_select",
         placeholder="Choose what you want to buy...",
         options=[
-            discord.SelectOption(label=name, description=f"{price} - {desc}"[:100], value=name)
+            discord.SelectOption(
+                label=name,
+                description=f"{price} - {desc}"[:100],
+                value=name,
+                emoji=PRODUCT_EMOJI.get(name),
+            )
             for name, (price, desc) in PRODUCTS.items()
         ],
     )
@@ -150,12 +189,201 @@ async def on_ready():
     print(f"Logged in as {bot.user}")
 
 
-@bot.tree.command(name="setup-server", description="Set up the whole Animemon store server")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_server(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
+# ---------- Server layout ----------
+async def ensure_giveaway_channel(guild: discord.Guild) -> discord.TextChannel:
+    """Returns the giveaways channel, creating it in the COMMUNITY category if it's missing."""
+    channel = find_channel(guild, "giveaways")
+    if channel:
+        return channel
+    staff = discord.utils.get(guild.roles, name=STAFF_ROLE)
+    category = next((c for c in guild.categories if c.name.endswith("COMMUNITY")), None)
+    if category is None:
+        category = await guild.create_category("💬 COMMUNITY")
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(
+            view_channel=True, send_messages=False, add_reactions=False, read_message_history=True
+        ),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, embed_links=True, attach_files=True
+        ),
+    }
+    if staff:
+        overwrites[staff] = discord.PermissionOverwrite(send_messages=True)
+    return await guild.create_text_channel(
+        "🎉┃giveaways",
+        category=category,
+        overwrites=overwrites,
+        topic="Free account giveaways. Tap Enter on a giveaway to join!",
+    )
 
+
+async def clear_bot_messages(channel: discord.TextChannel):
+    """Deletes the bot's own old messages in a channel (nobody else's)."""
+    try:
+        await channel.purge(limit=100, check=lambda m: m.author.id == bot.user.id)
+    except discord.HTTPException:
+        pass
+
+
+async def post_panels(guild: discord.Guild):
+    def m(suffix: str) -> str:
+        c = find_channel(guild, suffix)
+        return c.mention if c else f"#{suffix}"
+
+    welcome = styled(
+        "Welcome to wocks shop",
+        "Maxed and specific **Animemon** accounts, sent straight to your DMs. 🔥\n\n"
+        f"{DIVIDER}\n**Start here**\n"
+        f"📜 Read the rules in {m('rules')}\n"
+        f"ℹ️ See what we sell in {m('info')}\n"
+        f"💰 Check prices in {m('pricing')}\n"
+        f"🛍️ Ready? Order in {m('purchase')}\n"
+        f"{DIVIDER}",
+    )
+    welcome.add_field(
+        name="📩 Sent to your DMs", value="Keep your DMs open so we can send your order.", inline=True
+    )
+    welcome.add_field(
+        name="🎫 Easy ordering", value="Pick what you want from a menu. Staff does the rest.", inline=True
+    )
+    welcome.add_field(name="🎉 Giveaways", value=f"Free accounts in {m('giveaways')}.", inline=True)
+
+    rules = styled(
+        "Server rules",
+        f"Keep it clean so everyone has a good time.\n\n{DIVIDER}\n"
+        "**1️⃣ Be respectful.** No harassment, hate, or drama.\n"
+        "**2️⃣ No spam or ads.** That includes Discord invites and links.\n"
+        "**3️⃣ No inappropriate images.** Ever.\n"
+        "**4️⃣ No scams or chargebacks.** You will be banned.\n"
+        "**5️⃣ Follow staff.** Their decisions are final.\n"
+        "**6️⃣ Keep your DMs open** so we can send your order.\n"
+        "**7️⃣ All sales are final** unless staff says otherwise.\n"
+        f"{DIVIDER}",
+        color=discord.Color.red(),
+    )
+    rules.add_field(
+        name="⚠️ Heads up",
+        value="Breaking the rules can get you kicked or banned.",
+        inline=False,
+    )
+
+    info = styled("What we sell", f"Animemon accounts, ready to play.\n\n{DIVIDER}")
+    for name, (price, desc) in PRODUCTS.items():
+        info.add_field(name=f"{PRODUCT_EMOJI.get(name, '•')} {name}", value=desc, inline=False)
+    info.add_field(
+        name="📩 How you get it",
+        value="Once your payment is confirmed, your account is sent to your DMs.",
+        inline=False,
+    )
+
+    instructions = styled(
+        "How to buy",
+        f"Ordering takes about a minute.\n\n{DIVIDER}\n"
+        f"**1️⃣ Check the prices** in {m('pricing')}\n"
+        f"**2️⃣ Pick what you want** in {m('purchase')}\n"
+        "**3️⃣ A private ticket opens** with staff\n"
+        "**4️⃣ Pay** the way staff tells you\n"
+        "**5️⃣ Get your account** in your DMs 📩\n"
+        f"{DIVIDER}",
+        color=discord.Color.green(),
+    )
+    instructions.add_field(
+        name="⚠️ Important",
+        value="Keep your DMs open and never share your account details with anyone.",
+        inline=False,
+    )
+
+    pricing = styled("Pricing", f"Simple prices. Order in {m('purchase')}.\n\n{DIVIDER}")
+    for name, (price, desc) in PRODUCTS.items():
+        pricing.add_field(
+            name=f"{PRODUCT_EMOJI.get(name, '•')} {name}", value=f"**{price}**\n{desc}", inline=True
+        )
+    pricing.add_field(
+        name="💳 Payment",
+        value="Staff will go over payment options with you in your ticket.",
+        inline=False,
+    )
+
+    menu = "\n".join(
+        f"{PRODUCT_EMOJI.get(n, '•')} **{n}** ({p})" for n, (p, d) in PRODUCTS.items()
+    )
+    purchase = styled(
+        "Place an order",
+        "Pick what you want from the menu below and a private ticket opens with staff.\n\n"
+        f"{DIVIDER}\n{menu}\n{DIVIDER}",
+    )
+
+    support = styled(
+        "Need help?",
+        "Questions, a problem with an order, or something custom? "
+        "Tap the button below and staff will help you.\n\n"
+        f"{DIVIDER}\n🛍️ Want to buy something? Use {m('purchase')} instead.",
+        color=discord.Color.blurple(),
+    )
+
+    faq = styled("FAQ", f"Quick answers to the usual questions.\n\n{DIVIDER}")
+    faq.add_field(
+        name="How do I buy?",
+        value=f"Go to {m('purchase')}, pick what you want, and a ticket opens with staff.",
+        inline=False,
+    )
+    faq.add_field(
+        name="How do I get my account?",
+        value="It's sent to your DMs after payment is confirmed. Keep your DMs open!",
+        inline=False,
+    )
+    faq.add_field(
+        name="Can I choose the Animemon?",
+        value="Yes! Pick **Specific Animemon Account** or **Custom Order**.",
+        inline=False,
+    )
+    faq.add_field(
+        name="What can I pay with?",
+        value="Staff will go over payment options with you in your ticket.",
+        inline=False,
+    )
+    faq.add_field(
+        name="Something went wrong with my order?",
+        value=f"Open a ticket in {m('create-ticket')} and we'll sort it out.",
+        inline=False,
+    )
+    faq.add_field(
+        name="Are there free giveaways?",
+        value=f"Yes, keep an eye on {m('giveaways')}!",
+        inline=False,
+    )
+
+    vouches = styled(
+        "Vouches",
+        "Bought something? Leave a vouch so others know how it went. ⭐\n\n"
+        f"{DIVIDER}\nSay **what you bought** and **how it went**.",
+        color=discord.Color.gold(),
+    )
+
+    panels = [
+        ("welcome", welcome, None),
+        ("rules", rules, None),
+        ("info", info, None),
+        ("instructions", instructions, None),
+        ("pricing", pricing, None),
+        ("purchase", purchase, ProductView()),
+        ("create-ticket", support, TicketView()),
+        ("faq", faq, None),
+        ("vouches", vouches, None),
+    ]
+    for suffix, embed, view in panels:
+        channel = find_channel(guild, suffix)
+        if channel is None:
+            continue
+        await clear_bot_messages(channel)
+        kw = {"embed": embed}
+        if view is not None:
+            kw["view"] = view
+        await channel.send(**banner_kwargs(**kw))
+
+
+async def build_server(guild: discord.Guild):
+    """Creates anything that's missing (roles, categories, channels) and refreshes every panel."""
     # Roles
     staff = discord.utils.get(guild.roles, name=STAFF_ROLE) or await guild.create_role(
         name=STAFF_ROLE, color=discord.Color.red(), hoist=True, mentionable=True
@@ -192,31 +420,32 @@ async def setup_server(interaction: discord.Interaction):
     }
 
     async def category(name, overwrites=None):
-        existing = discord.utils.get(guild.categories, name=name)
+        key = name.split(" ", 1)[-1]
+        existing = next((c for c in guild.categories if c.name == name or c.name.endswith(key)), None)
         return existing or await guild.create_category(name, overwrites=overwrites or {})
 
     async def text(name, cat, overwrites):
-        existing = discord.utils.get(guild.text_channels, name=name)
+        existing = find_channel(guild, name.split("┃")[-1])
         return existing or await guild.create_text_channel(name, category=cat, overwrites=overwrites)
 
     # INFO
     info_cat = await category("📢 INFORMATION")
-    welcome = await text("👋┃welcome", info_cat, read_only)
-    rules = await text("📜┃rules", info_cat, read_only)
-    info = await text("ℹ️┃info", info_cat, read_only)
-    instructions = await text("📖┃instructions", info_cat, read_only)
+    await text("👋┃welcome", info_cat, read_only)
+    await text("📜┃rules", info_cat, read_only)
+    await text("ℹ️┃info", info_cat, read_only)
+    await text("📖┃instructions", info_cat, read_only)
     await text("📣┃announcements", info_cat, read_only)
 
     # STORE
     store_cat = await category("🛒 STORE")
-    pricing = await text("💰┃pricing", store_cat, read_only)
-    purchase = await text("🛍️┃purchase", store_cat, read_only)
+    await text("💰┃pricing", store_cat, read_only)
+    await text("🛍️┃purchase", store_cat, read_only)
     await text("⭐┃vouches", store_cat, chat)
     await text("📦┃restocks", store_cat, read_only)
 
     # SUPPORT
     support_cat = await category("🎧 SUPPORT")
-    ticket = await text("🎫┃create-ticket", support_cat, read_only)
+    await text("🎫┃create-ticket", support_cat, read_only)
     await text("❓┃faq", support_cat, read_only)
 
     # Ticket category (hidden, tickets go here)
@@ -226,6 +455,7 @@ async def setup_server(interaction: discord.Interaction):
     comm_cat = await category("💬 COMMUNITY")
     await text("💬┃general", comm_cat, chat)
     await text("🎮┃animemon-talk", comm_cat, chat)
+    await ensure_giveaway_channel(guild)
 
     # CUSTOMERS
     cust_cat = await category("✅ CUSTOMERS ONLY", customers_only)
@@ -236,66 +466,38 @@ async def setup_server(interaction: discord.Interaction):
     await text("🛡️┃staff-chat", staff_cat, staff_only)
     await text("📋┃orders-log", staff_cat, staff_only)
 
-    # ---- Post panels ----
-    await welcome.send(
-        embed=discord.Embed(
-            title="Welcome to the Animemon Store!",
-            description="Buy maxed Animemon accounts or accounts with the Animemon you want.\n"
-            "Read the rules and open a ticket in the purchase channel to order.",
-            color=discord.Color.purple(),
-        )
-    )
-    await rules.send(
-        embed=discord.Embed(
-            title="📜 Rules",
-            description="1. Be respectful.\n2. No spam or advertising.\n"
-            "3. No chargebacks / scamming.\n4. Follow staff instructions.\n"
-            "5. All sales are final unless staff says otherwise.",
-            color=discord.Color.red(),
-        )
-    )
-    await info.send(
-        embed=discord.Embed(
-            title="ℹ️ Info",
-            description="We sell Animemon accounts:\n• Maxed accounts\n"
-            "• Accounts with a specific Animemon of your choice\n• Custom orders\n\n"
-            "Accounts are delivered by staff after payment is confirmed.",
-            color=discord.Color.blurple(),
-        )
-    )
-    await instructions.send(
-        embed=discord.Embed(
-            title="📖 How to buy",
-            description="1. Check the pricing channel.\n"
-            "2. Go to the purchase channel and pick what you want.\n"
-            "3. A private ticket opens with staff.\n"
-            "4. Pay as staff instructs.\n5. Receive your account details in the ticket.",
-            color=discord.Color.green(),
-        )
-    )
+    await post_panels(guild)
 
-    price_lines = "\n".join(f"**{n}** - {p}\n{d}\n" for n, (p, d) in PRODUCTS.items())
-    await pricing.send(
-        embed=discord.Embed(title="💰 Pricing", description=price_lines, color=discord.Color.gold())
-    )
-    await purchase.send(
-        embed=discord.Embed(
-            title="🛍️ Purchase",
-            description="Pick what you want from the menu below to open an order ticket.",
-            color=discord.Color.purple(),
-        ),
-        view=ProductView(),
-    )
-    await ticket.send(
-        embed=discord.Embed(
-            title="🎫 Support",
-            description="Need help? Click the button to open a ticket.",
-            color=discord.Color.blurple(),
-        ),
-        view=TicketView(),
-    )
 
-    await interaction.followup.send("✅ Server set up!", ephemeral=True)
+BANNER_WARNING = (
+    "\n⚠️ I couldn't find `banner.gif`, so the animated banner is missing. "
+    "Upload it to your GitHub repo next to `bot.py`, restart, then run /update."
+)
+
+
+@bot.tree.command(name="setup-server", description="Set up the whole Animemon store server")
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_server(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await build_server(interaction.guild)
+    msg = "✅ Server set up!"
+    if not banner_exists():
+        msg += BANNER_WARNING
+    await interaction.followup.send(msg, ephemeral=True)
+
+
+@bot.tree.command(name="update", description="Refresh every panel with the newest design")
+@app_commands.checks.has_permissions(administrator=True)
+async def update(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await build_server(interaction.guild)
+    msg = (
+        "✅ Updated! I deleted my old panels and posted the new ones, and made sure every "
+        "channel (including giveaways) exists."
+    )
+    if not banner_exists():
+        msg += BANNER_WARNING
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 @setup_server.error
@@ -370,25 +572,34 @@ async def restock(
     note: Optional[str] = None,
     ping_everyone: bool = False,
 ):
-    channel = discord.utils.get(interaction.guild.text_channels, name=RESTOCK_CHANNEL)
+    channel = find_channel(interaction.guild, "restocks")
     if not channel:
         return await interaction.response.send_message(
             "Restock channel not found. Run /setup-server first.", ephemeral=True
         )
     price = PRODUCTS[product.value][0]
-    embed = discord.Embed(title="📦 RESTOCK!", color=discord.Color.green())
-    embed.add_field(name="Product", value=product.value, inline=True)
-    embed.add_field(name="Price", value=price, inline=True)
-    embed.add_field(name="Amount", value=str(amount), inline=True)
+    purchase = find_channel(interaction.guild, "purchase")
+    where = purchase.mention if purchase else "the purchase channel"
+    embed = styled(
+        "📦 RESTOCK!",
+        f"**New stock just dropped!** Open an order in {where} to grab yours.\n\n{DIVIDER}",
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name=f"{PRODUCT_EMOJI.get(product.value, '•')} Product", value=product.value, inline=True
+    )
+    embed.add_field(name="💵 Price", value=price, inline=True)
+    embed.add_field(name="📊 Amount", value=str(amount), inline=True)
     if animemon:
-        embed.add_field(name="Animemon", value=animemon, inline=False)
+        embed.add_field(name="🎯 Animemon", value=animemon, inline=False)
     if note:
-        embed.add_field(name="Note", value=note, inline=False)
-    embed.set_footer(text="Open a ticket in the purchase channel to order.")
+        embed.add_field(name="📝 Note", value=note, inline=False)
     await channel.send(
-        content="@everyone" if ping_everyone else None,
-        embed=embed,
-        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        **banner_kwargs(
+            content="@everyone" if ping_everyone else None,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        )
     )
     await interaction.response.send_message(f"Restock posted in {channel.mention}", ephemeral=True)
 
@@ -406,20 +617,18 @@ async def announce(
     message: str,
     ping_everyone: bool = False,
 ):
-    channel = discord.utils.get(interaction.guild.text_channels, name=ANNOUNCE_CHANNEL)
+    channel = find_channel(interaction.guild, "announcements")
     if not channel:
         return await interaction.response.send_message(
             "Announcements channel not found. Run /setup-server first.", ephemeral=True
         )
-    embed = discord.Embed(
-        title=f"📣 {title}",
-        description=message.replace("\\n", "\n"),
-        color=discord.Color.purple(),
-    )
+    embed = styled(f"📣 {title}", message.replace("\\n", "\n"))
     await channel.send(
-        content="@everyone" if ping_everyone else None,
-        embed=embed,
-        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        **banner_kwargs(
+            content="@everyone" if ping_everyone else None,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        )
     )
     await interaction.response.send_message(
         f"Announcement posted in {channel.mention}", ephemeral=True
@@ -693,17 +902,13 @@ async def send(
         blocks = []
         for i, (user, pw) in enumerate(picked, 1):
             blocks.append(f"**Account {i}**\nUsername: `{user}`\nPassword: `{pw}`")
-        embed = discord.Embed(
-            title=f"🛍️ Your order: {len(picked)}x {kind}",
-            description="\n\n".join(blocks),
-            color=discord.Color.purple(),
-        )
+        embed = styled(f"🛍️ Your order: {len(picked)}x {kind}", "\n\n".join(blocks))
 
         try:
             await member.send(
                 f"Hey {member.display_name}! 👋 Thank you so much for buying from "
                 f"{interaction.guild.name}, it genuinely means a lot. Here's your order:",
-                embed=embed,
+                **banner_kwargs(embed=embed),
             )
             await member.send(
                 "Please keep these to yourself and don't share them with anyone. "
@@ -764,27 +969,24 @@ def parse_duration(text: str) -> Optional[int]:
 def giveaway_embed(g: dict) -> discord.Embed:
     entries = len(g["entrants"])
     if g.get("ended"):
-        if g.get("winner_id"):
-            result = f"🏆 Winner: <@{g['winner_id']}>"
-        else:
-            result = "Nobody could be picked this time."
-        embed = discord.Embed(
-            title=f"🎉 GIVEAWAY ENDED: {g['prize']}",
-            description=f"{result}\n👤 Hosted by: <@{g['host_id']}>\n🎟️ Entries: {entries}",
+        embed = styled(
+            "🎉 GIVEAWAY ENDED",
+            f"**{g['prize']}**\n\n{DIVIDER}",
             color=discord.Color.dark_grey(),
         )
+        winner = f"<@{g['winner_id']}>" if g.get("winner_id") else "Nobody this time"
+        embed.add_field(name="🏆 Winner", value=winner, inline=True)
+        embed.add_field(name="🎟️ Entries", value=str(entries), inline=True)
+        embed.add_field(name="👤 Host", value=f"<@{g['host_id']}>", inline=True)
     else:
         end = int(g["end_ts"])
-        embed = discord.Embed(
-            title=f"🎉 GIVEAWAY: {g['prize']}",
-            description=(
-                "Press the button below to enter!\n\n"
-                f"⏰ Ends: <t:{end}:R> (<t:{end}:f>)\n"
-                f"👤 Hosted by: <@{g['host_id']}>\n"
-                f"🎟️ Entries: {entries}"
-            ),
-            color=discord.Color.purple(),
+        embed = styled(
+            "🎉 GIVEAWAY",
+            f"**{g['prize']}**\n\nTap **🎉 Enter** below for a chance to win!\n\n{DIVIDER}",
         )
+        embed.add_field(name="⏰ Ends", value=f"<t:{end}:R>\n<t:{end}:f>", inline=True)
+        embed.add_field(name="🎟️ Entries", value=str(entries), inline=True)
+        embed.add_field(name="👤 Host", value=f"<@{g['host_id']}>", inline=True)
     return embed
 
 
@@ -853,7 +1055,7 @@ def platform_of(member: discord.Member) -> str:
 async def send_reward_dm(member: discord.Member, g: dict) -> discord.Message:
     """DMs the winner their account. Raises discord.Forbidden if their DMs are closed."""
     platform = platform_of(member)
-    embed = discord.Embed(title="🔑 Your account", color=discord.Color.green())
+    embed = styled("🔑 Your account", color=discord.Color.green())
     kwargs = {}
     if platform in ("pc", "unknown"):
         embed.add_field(name="Username", value=f"```{g['username']}```", inline=False)
@@ -869,8 +1071,7 @@ async def send_reward_dm(member: discord.Member, g: dict) -> discord.Message:
     msg = await member.send(
         f"🎉 Congratulations {member.display_name}! You won **{g['prize']}**! "
         "Here are your account details:",
-        embed=embed,
-        **kwargs,
+        **banner_kwargs(embed=embed, **kwargs),
     )
     try:
         await member.send(
@@ -1013,6 +1214,15 @@ async def giveaway(
         )
     kind = reward.value
 
+    try:
+        channel = await ensure_giveaway_channel(interaction.guild)
+    except discord.HTTPException:
+        return await interaction.followup.send(
+            "I couldn't find or create a giveaways channel. Check that I have permission "
+            "to manage channels.",
+            ephemeral=True,
+        )
+
     if kind == "Custom":
         if not username or not password:
             return await interaction.followup.send(
@@ -1034,7 +1244,7 @@ async def giveaway(
 
     g = {
         "guild_id": interaction.guild.id,
-        "channel_id": interaction.channel.id,
+        "channel_id": channel.id,
         "host_id": interaction.user.id,
         "prize": prize,
         "kind": kind,
@@ -1045,17 +1255,18 @@ async def giveaway(
         "ended": False,
     }
     try:
-        message = await interaction.channel.send(embed=giveaway_embed(g), view=GiveawayView())
+        message = await channel.send(**banner_kwargs(embed=giveaway_embed(g), view=GiveawayView()))
     except discord.HTTPException:
         await return_to_stock(g)
         return await interaction.followup.send(
-            "I couldn't post in this channel. Check the bot's permissions here.", ephemeral=True
+            "I couldn't post in the giveaways channel. Check the bot's permissions there.",
+            ephemeral=True,
         )
 
     GIVEAWAYS[str(message.id)] = g
     save_giveaways()
     schedule_giveaway(str(message.id))
-    await interaction.followup.send(f"✅ Giveaway started in {interaction.channel.mention}.", ephemeral=True)
+    await interaction.followup.send(f"✅ Giveaway started in {channel.mention}.", ephemeral=True)
 
 
 # ---------- Restock info ----------
@@ -1104,19 +1315,18 @@ async def restock_info(
         )
     purchase = find_channel(interaction.guild, "purchase")
     where = purchase.mention if purchase else "the purchase channel"
-    embed = discord.Embed(
-        title="🔔 Restock!",
-        description=(
-            "**Wocks Shop is restocked, here's what's in stock!**\n\n"
-            + "\n".join(lines)
-            + f"\n\nOpen a ticket in {where} to order."
-        ),
+    embed = styled(
+        "🔔 Restock!",
+        "**Wocks Shop is restocked, here's what's in stock!**\n\n"
+        f"{DIVIDER}\n" + "\n".join(lines) + f"\n{DIVIDER}\n\nOpen a ticket in {where} to order.",
         color=discord.Color.green(),
     )
     await channel.send(
-        content="@everyone" if ping_everyone else None,
-        embed=embed,
-        allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        **banner_kwargs(
+            content="@everyone" if ping_everyone else None,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(everyone=ping_everyone),
+        )
     )
     await interaction.response.send_message(f"Restock posted in {channel.mention}", ephemeral=True)
 
