@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import random
 import re
 import time
 from datetime import timedelta
@@ -128,13 +129,17 @@ class Bot(commands.Bot):
         intents = discord.Intents.default()
         intents.members = True
         intents.message_content = True
+        intents.presences = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
         self.add_view(TicketView())
         self.add_view(CloseView())
         self.add_view(ProductView())
+        self.add_view(GiveawayView())
+        self.add_view(RevealView())
         await self.tree.sync()
+        resume_giveaways()
 
 
 bot = Bot()
@@ -723,6 +728,334 @@ async def send(
             f"{len([l for l in remaining if stock_type(l) == kind])} {kind} left in stock."
         )
     await interaction.followup.send(done, ephemeral=True)
+
+
+# ---------- Giveaways (owner only) ----------
+GIVEAWAY_FILE = os.path.join(BASE_DIR, "giveaways.json")
+GIVEAWAY_TASKS = set()
+
+
+def load_giveaways() -> dict:
+    try:
+        with open(GIVEAWAY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+GIVEAWAYS = load_giveaways()
+
+
+def save_giveaways():
+    with open(GIVEAWAY_FILE, "w", encoding="utf-8") as f:
+        json.dump(GIVEAWAYS, f)
+
+
+def parse_duration(text: str) -> Optional[int]:
+    """'30m', '2h', '1d', '1d12h' -> seconds. Returns None if it can't be read."""
+    t = text.lower().strip()
+    parts = re.findall(r"(\d+)\s*([smhdw])", t)
+    if not parts or re.sub(r"(\d+)\s*([smhdw])", "", t).strip():
+        return None
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    return sum(int(n) * mult[u] for n, u in parts)
+
+
+def giveaway_embed(g: dict) -> discord.Embed:
+    entries = len(g["entrants"])
+    if g.get("ended"):
+        if g.get("winner_id"):
+            result = f"🏆 Winner: <@{g['winner_id']}>"
+        else:
+            result = "Nobody could be picked this time."
+        embed = discord.Embed(
+            title=f"🎉 GIVEAWAY ENDED: {g['prize']}",
+            description=f"{result}\n👤 Hosted by: <@{g['host_id']}>\n🎟️ Entries: {entries}",
+            color=discord.Color.dark_grey(),
+        )
+    else:
+        end = int(g["end_ts"])
+        embed = discord.Embed(
+            title=f"🎉 GIVEAWAY: {g['prize']}",
+            description=(
+                "Press the button below to enter!\n\n"
+                f"⏰ Ends: <t:{end}:R> (<t:{end}:f>)\n"
+                f"👤 Hosted by: <@{g['host_id']}>\n"
+                f"🎟️ Entries: {entries}"
+            ),
+            color=discord.Color.purple(),
+        )
+    return embed
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self, disabled: bool = False):
+        super().__init__(timeout=None)
+        self.enter.disabled = disabled
+
+    @discord.ui.button(
+        label="Enter", emoji="🎉", style=discord.ButtonStyle.green, custom_id="giveaway_enter"
+    )
+    async def enter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        g = GIVEAWAYS.get(str(interaction.message.id))
+        if not g or g.get("ended"):
+            return await interaction.response.send_message("This giveaway has ended.", ephemeral=True)
+        if interaction.user.id in g["entrants"]:
+            return await interaction.response.send_message("You're already in! 🍀", ephemeral=True)
+        g["entrants"].append(interaction.user.id)
+        save_giveaways()
+        await interaction.response.edit_message(embed=giveaway_embed(g))
+        await interaction.followup.send("🎉 You're in! Good luck.", ephemeral=True)
+
+
+class RevealView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Show my account", emoji="🔑", style=discord.ButtonStyle.blurple,
+        custom_id="giveaway_reveal",
+    )
+    async def reveal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        g = next(
+            (
+                x for x in GIVEAWAYS.values()
+                if x.get("dm_message_id") == interaction.message.id
+                and x.get("winner_id") == interaction.user.id
+            ),
+            None,
+        )
+        if not g:
+            return await interaction.response.send_message(
+                "I couldn't find this reward. Message the owner for help.", ephemeral=True
+            )
+        await interaction.response.send_message(
+            "Here you go! The first message is your **username** and the second is your "
+            "**password**. Hold a message and tap **Copy Text** to copy it 📋"
+        )
+        await interaction.followup.send(g["username"])
+        await interaction.followup.send(g["password"])
+
+
+def platform_of(member: discord.Member) -> str:
+    mobile = member.mobile_status != discord.Status.offline
+    pc = (
+        member.desktop_status != discord.Status.offline
+        or member.web_status != discord.Status.offline
+    )
+    if mobile and not pc:
+        return "mobile"
+    if pc and not mobile:
+        return "pc"
+    return "unknown"
+
+
+async def send_reward_dm(member: discord.Member, g: dict) -> discord.Message:
+    """DMs the winner their account. Raises discord.Forbidden if their DMs are closed."""
+    platform = platform_of(member)
+    embed = discord.Embed(title="🔑 Your account", color=discord.Color.green())
+    kwargs = {}
+    if platform in ("pc", "unknown"):
+        embed.add_field(name="Username", value=f"```{g['username']}```", inline=False)
+        embed.add_field(name="Password", value=f"```{g['password']}```", inline=False)
+    if platform == "mobile":
+        embed.description = (
+            "Tap **Show my account** below, then hold a message and tap **Copy Text**."
+        )
+    if platform in ("mobile", "unknown"):
+        kwargs["view"] = RevealView()
+        if platform == "unknown":
+            embed.set_footer(text="On mobile? Tap the button to copy each one easily.")
+    msg = await member.send(
+        f"🎉 Congratulations {member.display_name}! You won **{g['prize']}**! "
+        "Here are your account details:",
+        embed=embed,
+        **kwargs,
+    )
+    try:
+        await member.send(
+            "Please keep this to yourself and don't share it with anyone. "
+            "If you have any questions or something isn't working, just message me. Enjoy! 🙌"
+        )
+    except discord.HTTPException:
+        pass
+    return msg
+
+
+async def return_to_stock(g: dict):
+    """Puts an unused Maxed account back into stock."""
+    if g.get("kind") != "Maxed" or not g.get("username"):
+        return
+    path = os.path.join(BASE_DIR, STOCK_FILES["Maxed"])
+    async with STOCK_LOCK:
+        write_stock(path, read_stock(path) + [f"{g['username']}:{g['password']}"])
+    g["username"] = g["password"] = ""
+
+
+async def finish_giveaway(message_id: str):
+    g = GIVEAWAYS.get(message_id)
+    if not g or g.get("ended"):
+        return
+    g["ended"] = True
+    save_giveaways()
+
+    guild = bot.get_guild(g["guild_id"])
+    channel = guild.get_channel(g["channel_id"]) if guild else None
+
+    winner, dm_msg = None, None
+    entrants = list(g["entrants"])
+    random.shuffle(entrants)
+    for uid in entrants:
+        if not guild:
+            break
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.HTTPException:
+                continue
+        if member.bot:
+            continue
+        try:
+            dm_msg = await send_reward_dm(member, g)
+            winner = member
+            break
+        except discord.HTTPException:
+            continue  # DMs closed, try the next person
+
+    g["winner_id"] = winner.id if winner else None
+    g["dm_message_id"] = dm_msg.id if dm_msg else None
+    if not winner:
+        await return_to_stock(g)
+    save_giveaways()
+
+    if channel is None:
+        return
+    try:
+        message = await channel.fetch_message(int(message_id))
+        await message.edit(embed=giveaway_embed(g), view=GiveawayView(disabled=True))
+    except discord.HTTPException:
+        pass
+    try:
+        if winner:
+            await channel.send(
+                f"🎉 Congrats {winner.mention}! You won the **{g['prize']}**! "
+                "Check your DMs for the rewards!",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+        elif entrants:
+            await channel.send(
+                f"The **{g['prize']}** giveaway ended, but I couldn't send the prize to anyone "
+                "(their DMs are closed). Staff will sort it out."
+            )
+        else:
+            await channel.send(f"The **{g['prize']}** giveaway ended and nobody entered. 😢")
+    except discord.HTTPException:
+        pass
+
+
+async def run_giveaway(message_id: str):
+    try:
+        await bot.wait_until_ready()
+        g = GIVEAWAYS.get(message_id)
+        if not g:
+            return
+        delay = g["end_ts"] - time.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await finish_giveaway(message_id)
+    except Exception as e:
+        print("Giveaway error:", e)
+
+
+def schedule_giveaway(message_id: str):
+    task = asyncio.create_task(run_giveaway(message_id))
+    GIVEAWAY_TASKS.add(task)
+    task.add_done_callback(GIVEAWAY_TASKS.discard)
+
+
+def resume_giveaways():
+    """Called on startup so running giveaways survive a restart."""
+    for message_id, g in GIVEAWAYS.items():
+        if not g.get("ended"):
+            schedule_giveaway(message_id)
+
+
+@bot.tree.command(name="giveaway", description="Start an account giveaway (owner only)")
+@app_commands.describe(
+    prize="What it's for (everyone sees this)",
+    duration="How long it runs, like 30m, 2h, 1d or 1d12h",
+    reward="Where the account comes from",
+    username="Custom only: the account's username",
+    password="Custom only: the account's password",
+)
+@app_commands.choices(
+    reward=[
+        app_commands.Choice(name="Maxed account (from stock)", value="Maxed"),
+        app_commands.Choice(name="Custom account (I'll type it)", value="Custom"),
+    ]
+)
+@owner_only()
+async def giveaway(
+    interaction: discord.Interaction,
+    prize: app_commands.Range[str, 1, 100],
+    duration: str,
+    reward: app_commands.Choice[str],
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    seconds = parse_duration(duration)
+    if seconds is None or seconds < 10 or seconds > 30 * 86400:
+        return await interaction.followup.send(
+            "Use a time like `30m`, `2h`, `1d` or `1d12h` (between 10 seconds and 30 days).",
+            ephemeral=True,
+        )
+    kind = reward.value
+
+    if kind == "Custom":
+        if not username or not password:
+            return await interaction.followup.send(
+                "For Custom, fill in both the username and the password.", ephemeral=True
+            )
+        username, password = username.strip(), password.strip()
+    else:
+        # reserve one Maxed account now so it can't be sold before the giveaway ends
+        path = os.path.join(BASE_DIR, STOCK_FILES["Maxed"])
+        async with STOCK_LOCK:
+            stock = read_stock(path)
+            eligible = [l for l in stock if stock_type(l) == "Maxed"]
+            if not eligible:
+                return await interaction.followup.send("No Maxed accounts left in stock.", ephemeral=True)
+            line = eligible[0]
+            stock.remove(line)
+            write_stock(path, stock)
+        username, password = line.split(":", 1)
+
+    g = {
+        "guild_id": interaction.guild.id,
+        "channel_id": interaction.channel.id,
+        "host_id": interaction.user.id,
+        "prize": prize,
+        "kind": kind,
+        "username": username,
+        "password": password,
+        "end_ts": int(time.time()) + seconds,
+        "entrants": [],
+        "ended": False,
+    }
+    try:
+        message = await interaction.channel.send(embed=giveaway_embed(g), view=GiveawayView())
+    except discord.HTTPException:
+        await return_to_stock(g)
+        return await interaction.followup.send(
+            "I couldn't post in this channel. Check the bot's permissions here.", ephemeral=True
+        )
+
+    GIVEAWAYS[str(message.id)] = g
+    save_giveaways()
+    schedule_giveaway(str(message.id))
+    await interaction.followup.send(f"✅ Giveaway started in {interaction.channel.mention}.", ephemeral=True)
 
 
 # ---------- Restock info ----------
