@@ -542,10 +542,14 @@ async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range
 
 # ---------- Send orders (owner only) ----------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Maxed accounts have "MaxedOutAccount" in the password, Specific ones have "PayToWinAccount".
 STOCK_FILES = {
     "Maxed": "stock/maxed.txt",
-    "Pay To Win": "stock/paytowin.txt",
-    "Custom": "stock/custom.txt",
+    "Specific": "stock/paytowin.txt",
+}
+PASSWORD_KEYWORDS = {
+    "Maxed": "maxedoutaccount",
+    "Specific": "paytowinaccount",
 }
 STOCK_LOCK = asyncio.Lock()
 
@@ -570,37 +574,122 @@ def write_stock(path: str, lines: list):
         f.write("\n".join(lines) + ("\n" if lines else ""))
 
 
+def stock_type(line: str) -> Optional[str]:
+    """Which category an account line belongs to, going by its password."""
+    password = line.split(":", 1)[1].lower()
+    for name, keyword in PASSWORD_KEYWORDS.items():
+        if keyword in password:
+            return name
+    return None
+
+
+@bot.tree.command(name="addstock", description="Add accounts from a .txt file (owner only)")
+@app_commands.describe(file="A .txt file with one username:password per line")
+@owner_only()
+async def addstock(interaction: discord.Interaction, file: discord.Attachment):
+    await interaction.response.defer(ephemeral=True)
+    if file.size > 1_000_000:
+        return await interaction.followup.send("That file is too big (max 1 MB).", ephemeral=True)
+    try:
+        text = (await file.read()).decode("utf-8-sig", errors="replace")
+    except discord.HTTPException:
+        return await interaction.followup.send("I couldn't read that file.", ephemeral=True)
+
+    new = {name: [] for name in STOCK_FILES}
+    skipped = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        kind = stock_type(line) if ":" in line else None
+        if kind is None:
+            skipped += 1
+            continue
+        new[kind].append(line)
+
+    added, totals, dupes = {}, {}, 0
+    async with STOCK_LOCK:
+        for name, lines in new.items():
+            path = os.path.join(BASE_DIR, STOCK_FILES[name])
+            existing = read_stock(path)
+            have = {l.split(":", 1)[0].lower() for l in existing}
+            fresh = []
+            for l in lines:
+                username = l.split(":", 1)[0].lower()
+                if username in have:
+                    dupes += 1
+                    continue
+                have.add(username)
+                fresh.append(l)
+            if fresh:
+                write_stock(path, existing + fresh)
+            added[name] = len(fresh)
+            totals[name] = len(existing) + len(fresh)
+
+    msg = (
+        f"✅ Added **{added['Maxed']}** Maxed and **{added['Specific']}** Specific.\n"
+        f"In stock now: **{totals['Maxed']}** Maxed, **{totals['Specific']}** Specific."
+    )
+    if dupes:
+        msg += f"\nSkipped {dupes} duplicate username(s)."
+    if skipped:
+        msg += (
+            f"\nSkipped {skipped} line(s) I couldn't sort. Each line needs to look like "
+            "`username:password` with MaxedOutAccount or PayToWinAccount in the password."
+        )
+    await interaction.followup.send(msg, ephemeral=True)
+
+
 @bot.tree.command(name="send", description="Send an order to a buyer's DMs (owner only)")
 @app_commands.describe(
     member="Who bought it",
-    amount="How many accounts to send",
-    category="Which type of account",
+    category="What they bought",
+    amount="How many accounts (Maxed or Specific)",
+    username="Custom only: the account's username",
+    password="Custom only: the account's password",
 )
-@app_commands.choices(category=[app_commands.Choice(name=n, value=n) for n in STOCK_FILES])
+@app_commands.choices(
+    category=[app_commands.Choice(name=n, value=n) for n in ["Maxed", "Specific", "Custom"]]
+)
 @owner_only()
 async def send(
     interaction: discord.Interaction,
     member: discord.Member,
-    amount: app_commands.Range[int, 1, 50],
     category: app_commands.Choice[str],
+    amount: app_commands.Range[int, 1, 50] = 1,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
 ):
     await interaction.response.defer(ephemeral=True)
-    path = os.path.join(BASE_DIR, STOCK_FILES[category.value])
+    kind = category.value
 
     async with STOCK_LOCK:
-        stock = read_stock(path)
-        if len(stock) < amount:
-            return await interaction.followup.send(
-                f"Not enough stock. Only {len(stock)} left in {category.value}.", ephemeral=True
-            )
-        picked, remaining = stock[:amount], stock[amount:]
+        path = remaining = None
+        if kind == "Custom":
+            if not username or not password:
+                return await interaction.followup.send(
+                    "For Custom, fill in both the username and the password.", ephemeral=True
+                )
+            picked = [(username.strip(), password.strip())]
+        else:
+            path = os.path.join(BASE_DIR, STOCK_FILES[kind])
+            stock = read_stock(path)
+            eligible = [l for l in stock if stock_type(l) == kind]
+            if len(eligible) < amount:
+                return await interaction.followup.send(
+                    f"Not enough stock. Only {len(eligible)} {kind} left.", ephemeral=True
+                )
+            chosen = eligible[:amount]
+            remaining = list(stock)
+            for l in chosen:
+                remaining.remove(l)
+            picked = [tuple(l.split(":", 1)) for l in chosen]
 
         blocks = []
-        for i, line in enumerate(picked, 1):
-            username, password = line.split(":", 1)
-            blocks.append(f"**Account {i}**\nUsername: `{username}`\nPassword: `{password}`")
+        for i, (user, pw) in enumerate(picked, 1):
+            blocks.append(f"**Account {i}**\nUsername: `{user}`\nPassword: `{pw}`")
         embed = discord.Embed(
-            title=f"🛍️ Your order: {amount}x {category.value}",
+            title=f"🛍️ Your order: {len(picked)}x {kind}",
             description="\n\n".join(blocks),
             color=discord.Color.purple(),
         )
@@ -623,12 +712,17 @@ async def send(
                 ephemeral=True,
             )
 
-        write_stock(path, remaining)
+        if path:
+            write_stock(path, remaining)
 
-    await interaction.followup.send(
-        f"✅ Sent {amount}x {category.value} to {member.mention}. {len(remaining)} left in stock.",
-        ephemeral=True,
-    )
+    if kind == "Custom":
+        done = f"✅ Sent the custom account to {member.mention}."
+    else:
+        done = (
+            f"✅ Sent {len(picked)}x {kind} to {member.mention}. "
+            f"{len([l for l in remaining if stock_type(l) == kind])} {kind} left in stock."
+        )
+    await interaction.followup.send(done, ephemeral=True)
 
 
 # ---------- Restock info ----------
