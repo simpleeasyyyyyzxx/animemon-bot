@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import random
@@ -1662,6 +1663,211 @@ async def on_message(message: discord.Message):
     if await security_check(message):
         return
     await faq_reply(message)
+
+
+# ---------- Reaction roles ----------
+REACTION_FILE = os.path.join(BASE_DIR, "reaction_roles.json")
+
+# Retro pixel-art emoji for the server (images are built in, nothing to upload)
+EMOJI_DATA = {
+    "wocksorb": "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAADdklEQVR42u3dvWsUQRzG8URSiIUGbSwkIEiKEAQDgkXKK4KkSJFGsQnYJlgFtQghjZJK4h9gpaZMcQSLFCIprCJISOAQhGBho2hqITY2O+qt687s7e19vt2wx97u5snveXZuXoaGAAAAAAAAAABAkxlu2g1dGp08SXn+T9/2G/XMTvkfGGwIgAAgAzTI05fndpNez/rWdKMygwrAAkAAkAHq6vlFPX26dS7q9ezufM+09zrFrmfn4H6tM4EKwAJAAJAB6ur5eZ4+diPbPnob1/PLEmaGumUCFYAFgAAgA9TF8xefdff8d8/jXk9sz++3TKACsAAQAGSAunh+bI8PGR253vV4+9VOpX+AzTePM+2jr+1KM4EKwAJAAJAB+tXzr00tZNof3+8nfWCXr05m2k/Xn5TqBwjpfN6tNBOoACwABICBZSS158ceo5fn+TeXriR9YNsb2e+bnWl17UcoOoZw/GLuvIOTmJlABWABIADIAFVR9L2/154fEn7f9saHrplgr7OqAoAAQAAYyAxQdNx+as+fO3jZ9fjWxK2omWBlKZsB1jZWVQAQAAgAdaBwP3Lqvv9wzF5sz390IXv8wZehqJkg5PD16Ux74e58qfPFHi+gArAAEAD0AzSFsp6fd76imeD3MYrzKgAIAAQAGWAof65eUY++fbac54e024fZB7a+kmn/WF4rdL6ivw2E7/0qAAgABIB+zQDhmjyzM3HP/+I4rueHHO91Mu0zkZ9Pas9XAUAAIABUlQHy1uEL59KF4+rzCPvm88b8lfb8zc1SzyN876/a81UAEAAIAKkyQNVr7xbNBFV7fq/f81UAEAAIAH+h9Jpz4TyB1kR27dup8WJ77S4u38u0Y88NDH/Pj+354dzAkDsPW6XOH3vdQBWABYAAIAPUJQOE5P02UPUaQVV7vgwAFgACQCJqPzcwb7xA6MHp1wqu1vNVABAACAB17QdI3S+Qt95+ONcu3NMn9R5CqT3fnkFgASAA9EsGKJsJiu6xU5QwM4T0ety+vYPBAkAAaEoGyMsEY+dnM8f/Yd+8pDTd81UAEAAIAL+ofDzAHzzupNvnU2eCQfN8FQAEAAJArzJA2UyQR15mGHTPVwFAACAA1CUDpM4EqT39P+5HBQABgABQB4abdkPheIMKMooKAAIAAQAAAAAAAAAAAKBu/AQi91vhvW5ZgQAAAABJRU5ErkJggg==",
+    "wocksupdate": "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAACDUlEQVR42u3dvyuEcRzAcSduMMhoUFa/5ktZbCZlIZMy+AtE/gT5MTHoUiSDMCgT3WCxyICQZCGD8SwWA6Pu0v1wd+6e5/t6beeucz3Pu8/30y3X1AQAAAAAAMRZotE+UFfHwJfb8uM1e1vTe9TsEodNAALADtBAZ/zpRSaoG5De3C34/GF6u6Y7gQngCEAABKvlv8/8Ymf81fW9u2ICIAAEQAR3gGJnvjPeBEAACIAwvgco1+LyTqwv+MLclAmAABAAdoASTC5tRfoC781PmwAIAAEgAASAABAAvgco0dnlZ1Xf72S2teDzI6ufJgACQADYAWKg2Jlf7PVx3wlMAEcAAsAOEOqZH/pOYAI4AhAAdgBnfpg7gQngCEAA2AGiKv8Mfjg7ynn8fDxe0ft3jx6U9fqe4TETAAEgAOwAdVDrMzhqZ7wJgAAQAAJAAAgAARCl7wFeHh4rfIf+un6epAmAABAAdoC66J25y3n88eb3CkwABIAACGEHyNfW2eeumwAIAAEQgR0gebPiLpkACAABEMAO0Gi/q2cCIAAEgAAQAAJAAPgeoHrW1zaCvgGpwZQJgAAQAEHuAPnO93PPxKGJi1g9bwIgAASAHeB370+ZvL+0x+p5EwABIABC2QHSm7uusgmAABAAAkAACAAB0BgStf4HXR0DXy7z371mbxMmAAJAAAAAAAAAAJTpGxC7eDI+LfN6AAAAAElFTkSuQmCC",
+    "wocksannounce": "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAACVUlEQVR42u3dL08bYRwH8CtBIgaamguZWHgBCwKFJGGyL2BqqZglqSTgyYJC8gIgQaIQpEFNEASiZmi2LHgwE9wTuGt3f+g99/m4pgTRfvP7fftc4ZIEAAAAAACIWc9LkG/1w/rTy8f3f26ies0WvMXdJgACgA7Amzv/12Qv83w/HSUxdQITwApAANABurrjQ+HOL9L2TmACWAEIAJ212Lkdv39Y8Bv+5j67u3FsAiAACAA6QCt3fGBQbue/cq2gVd8fMAGsAAQAHSDaHR/4ffkz83h5kJoACAACgA4Q4Y6vW9PXBp4ejjKvX2/lW88EQAAQAOahA8S24+dNuPPLdgITwApAANAB7HgTAAFAANAB8na+HV+tqs/2TQAEAAGgrnMAO75aVZ/tmwAIAAJAXR3AjjcBEAAEAAFAABAABAABQAAQAASAVpn5WsDl3W3u85sfP3lVTQAEAAEgwg6gI1TL3wVgBSAAxNIBynaErnWGpne+CYAAIABM2wHCe94MJ0nu/wj6kX5utDM4VzABEAAEgGbOAYrugxd2hO+D7H311q7PozpXOLj6mnl8ko5qfcPcLwArAAHgvTpAWadLqzP9/JfH+1o7w07SrvsGVn3twASwAhAAdIB5NZyMc58ve+3hbCt7LrFzsZ37OT+8T2A/+NxfdE5iAiAACAA6wP+Z9fsJVXeGps/+TQAEAAFAB5iuExSfKxR0hq0k91yg7Z/7TQAEAAEglg5QdWcIO8IwHUe1800ABAAB4J/a91l47+G6P+djAiAACAAAAAAAAAAAQEc9A7sitLM5l5AJAAAAAElFTkSuQmCC",
+    "wocksrestock": "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAACHUlEQVR42u3cMU7CUACA4WLQyRjiTIwxxolZOQATcfQMzh7AkTN4AM/gyOCIhpGJgRDDZBwYjIMm1MGJmrSWUkvp922GUOrrn/ceFQkCAKCKaoagXMLPQbh0Affama7hjiGtNgEIAAEgAASAAHAfgI16n//L7sXyz19P8Rc44T6BGcASgACwB6CcewR/C8ASgABYUb3oE2g2WmGVL8BsPqqZARAAAmAb7wMkrfH926NKX4BO76XQPYIZwBKAALAHyGuNnz42Y58/7E+Xfm4EJ1s94KedRarxuOrVc90jmAEsAQiAykr9t4Domp/8Pn5hlDNIGt9OLwiz7AnMAJYABIA9wKrGk7f4973B4VqPV/r7ABs2HmYASwACQAAIAAEgAASAABAAAmDr1bf9F+xep7v3Hv1M3uvkwAyAABAAAkAACAAB4D5ASZ1fTmMfv7sxAyAABIA9wF8Mxu+xj3dTfg4+6XhppX39TTuf5NffMQMgAARAIXuA9tl+rieY9/HX/frRNTvr+Sc9/374YQZAAAiAQvYAZfP8cBz7ePQzgWYABIAAsAcop6qt6WYABIAAsAf4Ef3fvnXfqzcDIAAEgAAQAAJAAAgAASAABIAAEAACQAAIAAEgAASAABAAAkAACAABIAAEwD/buO8KTnv8vM9/3cf3XcFYAhAAAkAACAABUKBa1gM0G63QMBZnNh/VzAAIAAEAAAAAAAAQ8Q2cGG+I+D44uwAAAABJRU5ErkJggg==",
+    "wocksgiveaway": "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAACqElEQVR42u3dMWsTYRgH8ItEl3ZwakGig5OVjgUddBAc8gHEMULRwdWxH8LVzQ8gzhJcHHQQKeIg0tmWQKWDS5YucRPuLeS4vu97ucv9fltok7x5++d5nrtcmqIAAAAA+mIQ+wCL86+L0gNeuz+wrd1xxRYIAAJAXw3btqDR9d1FzP1P/v4c9Hl9KgACgACQagYIj/MvuHqv1u/f3Hq+9OEO79yNekF7R8UipgdX9fhVr08FQAAQABLJ/l5A2FNje2isvaNfWWeQ1OvLPROoAFoAAoDzAOtie/ygdPt0+iWqx09Pfpduj0e3VAAEAAHADJDhuD/suXU9y7xhseurmiHC/QrfO0h9XkAF0AIQAMwAqYQ9Kuxhqz7X3nbeC0ALQADoygwQe5183ePkVWt6fVX7GzsjqABaAAKAGeCyPen4w+OkCzp9NVvrDd9+fWPpz4+L8s8/vZ0u/f3J+92o9wpUAC0AAcAMcFnzH4dJF7Q5iXyAP3k3bHMyi9yvmQqAACAArMUM0DbzrXfl4+7x09Lt8HMCofCavycHQxUAAUAAEAAEAAFAABAABAABQADosugT3d++n7X6BT4arffrUwEQAASApmaA8Lrz8Lr0UOrPDdT2MXKG2B9nXV71df/DWn8PFQABQABo6jxA2IPq/r+A1J8rCG0Ut6Pun3t9sfutAiAACAACgAAgAAgATZ4H6LuNl59Lt+dvHqoACAACgBmgBz22az1fBUAAEAC6MgN0vceqAAgAAoAZoJ/afh5DBdACEADMAOTR9vMYKoAWgABgBnBcrQIgAAgAZgDH1f2ZUVQALQABwAygh/ZjRlEBEAAEgKZmgKr/hXvBi52kz+/7AlQABAABQAAQAAQAAeC/Qe4nqPv9AZSl/n4AFQABQAAAAAAAeucf+jW4rV3pWW4AAAAASUVORK5CYII=",
+}
+
+ROLE_OPTIONS = [
+    {"role": "Update Pings", "emoji": "wocksupdate", "fallback": "🔔",
+     "desc": "Bot and server updates"},
+    {"role": "Announcement Pings", "emoji": "wocksannounce", "fallback": "📢",
+     "desc": "Big news and announcements"},
+    {"role": "Restock Pings", "emoji": "wocksrestock", "fallback": "📦",
+     "desc": "The moment accounts are restocked"},
+    {"role": "Giveaway Pings", "emoji": "wocksgiveaway", "fallback": "🎉",
+     "desc": "Free account giveaways"},
+]
+
+
+def load_reaction_roles() -> dict:
+    try:
+        with open(REACTION_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+REACTION_ROLES = load_reaction_roles()
+
+
+def save_reaction_roles():
+    with open(REACTION_FILE, "w", encoding="utf-8") as f:
+        json.dump(REACTION_ROLES, f)
+
+
+async def ensure_roles_channel(guild: discord.Guild) -> discord.TextChannel:
+    """Returns the roles channel, creating it in the INFORMATION category if it's missing."""
+    channel = find_channel(guild, "roles")
+    if channel:
+        return channel
+    staff = discord.utils.get(guild.roles, name=STAFF_ROLE)
+    category = next((c for c in guild.categories if c.name.endswith("INFORMATION")), None)
+    if category is None:
+        category = await guild.create_category("📢 INFORMATION")
+    overwrites = {
+        # everyone can read it and react, but nobody can type
+        guild.default_role: discord.PermissionOverwrite(
+            view_channel=True, send_messages=False, add_reactions=True, read_message_history=True
+        ),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, embed_links=True, attach_files=True,
+            add_reactions=True,
+        ),
+    }
+    if staff:
+        overwrites[staff] = discord.PermissionOverwrite(send_messages=True)
+    return await guild.create_text_channel(
+        "🎭┃roles",
+        category=category,
+        overwrites=overwrites,
+        topic="React to pick your ping roles. Remove your reaction to turn a ping off.",
+    )
+
+
+async def ensure_emoji(guild: discord.Guild, name: str) -> Optional[discord.Emoji]:
+    """Adds one of the server emoji. An older emoji with the same name is replaced by the new art."""
+    old = discord.utils.get(guild.emojis, name=name)
+    if old:
+        try:
+            await old.delete(reason="Replacing with the latest wocks shop emoji")
+        except discord.HTTPException:
+            return old  # can't replace it, keep using the old one
+    try:
+        return await guild.create_custom_emoji(
+            name=name, image=base64.b64decode(EMOJI_DATA[name]), reason="wocks shop role emoji"
+        )
+    except discord.HTTPException:
+        return None  # no free emoji slots or no permission, the normal emoji is used instead
+
+
+@bot.tree.command(name="create-roles", description="Create the ping roles and a channel to pick them")
+@app_commands.checks.has_permissions(administrator=True)
+async def create_roles(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    warnings = []
+
+    channel = await ensure_roles_channel(guild)
+
+    mapping, rows, reactions = {}, [], []
+    for opt in ROLE_OPTIONS:
+        role = discord.utils.get(guild.roles, name=opt["role"])
+        try:
+            if role is None:
+                role = await guild.create_role(
+                    name=opt["role"],
+                    permissions=discord.Permissions.none(),
+                    colour=BRAND,
+                    mentionable=True,
+                    hoist=False,
+                    reason="Ping role (no permissions)",
+                )
+            else:
+                # a ping role must never carry permissions
+                role = await role.edit(
+                    permissions=discord.Permissions.none(), mentionable=True, hoist=False,
+                    reason="Ping roles never get permissions",
+                )
+        except discord.HTTPException:
+            warnings.append(f"Couldn't set up **{opt['role']}**. Move my role above it and try again.")
+            continue
+        if role.permissions.value != 0:
+            warnings.append(f"**{opt['role']}** still has permissions, so I left it out.")
+            continue
+
+        emoji = await ensure_emoji(guild, opt["emoji"])
+        shown = str(emoji) if emoji else opt["fallback"]
+        key = str(emoji.id) if emoji else opt["fallback"]
+        mapping[key] = role.id
+        rows.append(f"{shown} **{role.name}**: {opt['desc']}")
+        reactions.append(emoji if emoji else opt["fallback"])
+
+    if not mapping:
+        return await interaction.followup.send(
+            "I couldn't set up any roles.\n" + "\n".join(warnings), ephemeral=True
+        )
+
+    orb = await ensure_emoji(guild, "wocksorb")
+    orb_text = str(orb) if orb else "🔮"
+    embed = styled(
+        "Pick your pings",
+        f"{orb_text} React below to get pinged for what you care about. "
+        "Remove your reaction to turn it off.\n\n"
+        f"{DIVIDER}\n" + "\n".join(rows) + f"\n{DIVIDER}",
+    )
+    embed.add_field(
+        name="🔒 Safe roles",
+        value="These roles are only for pings. They don't give any permissions.",
+        inline=False,
+    )
+
+    await clear_bot_messages(channel)
+    message = await channel.send(**banner_kwargs(embed=embed))
+    for r in reactions:
+        await message.add_reaction(r)
+
+    # forget old panels for this server, remember the new one
+    for mid in [m for m, v in REACTION_ROLES.items() if v.get("guild_id") == guild.id]:
+        del REACTION_ROLES[mid]
+    REACTION_ROLES[str(message.id)] = {"guild_id": guild.id, "roles": mapping}
+    save_reaction_roles()
+
+    msg = f"✅ Roles ready in {channel.mention}. Reacting gives the role, un-reacting removes it."
+    if warnings:
+        msg += "\n⚠️ " + "\n⚠️ ".join(warnings)
+    await interaction.followup.send(msg, ephemeral=True)
+
+
+async def handle_reaction_role(payload: discord.RawReactionActionEvent, add: bool):
+    if payload.guild_id is None or payload.user_id == bot.user.id:
+        return
+    entry = REACTION_ROLES.get(str(payload.message_id))
+    if not entry:
+        return
+    key = str(payload.emoji.id) if payload.emoji.id else payload.emoji.name
+    role_id = entry["roles"].get(key)
+    if not role_id:
+        return
+    guild = bot.get_guild(payload.guild_id)
+    role = guild.get_role(role_id) if guild else None
+    # never hand out a role that carries any permissions
+    if role is None or role.permissions.value != 0:
+        return
+    member = guild.get_member(payload.user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except discord.HTTPException:
+            return
+    if member.bot:
+        return
+    try:
+        if add:
+            await member.add_roles(role, reason="Reaction role")
+        else:
+            await member.remove_roles(role, reason="Reaction role removed")
+    except discord.HTTPException as e:
+        print("Reaction role error:", e)
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    await handle_reaction_role(payload, add=True)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    await handle_reaction_role(payload, add=False)
 
 
 bot.run(TOKEN)
