@@ -234,7 +234,11 @@ class Bot(commands.Bot):
         self.add_view(ProductView())
         self.add_view(GiveawayView())
         self.add_view(RevealView())
-        await self.tree.sync()
+        try:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} slash commands")
+        except Exception as e:
+            print("Slash command sync FAILED:", e)
         resume_giveaways()
 
 
@@ -1880,15 +1884,17 @@ async def install_emojis(guild: discord.Guild) -> dict:
         if existing:
             try:
                 await existing.delete(reason="Replacing with the latest wocks shop emoji")
-            except discord.HTTPException:
+            except discord.HTTPException as e:
+                print(f"Couldn't replace emoji {name}: {e}")
                 result[name] = existing
                 continue
         try:
             result[name] = await guild.create_custom_emoji(
                 name=name, image=base64.b64decode(data), reason="wocks shop emoji"
             )
-        except discord.HTTPException:
-            result[name] = None  # no free slots, the normal emoji is used instead
+        except discord.HTTPException as e:
+            print(f"Couldn't create emoji {name}: {e}")
+            result[name] = None  # no free slots / no permission, the normal emoji is used instead
     state[str(guild.id)] = EMOJI_VERSION
     save_emoji_state(state)
     remember_emojis(result)
@@ -2130,4 +2136,5 @@ EMOJI_DATA = {
 }
 
 
+print(f"Starting wocks shop bot (emoji set v{EMOJI_VERSION})")
 bot.run(TOKEN)
