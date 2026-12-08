@@ -2942,6 +2942,7 @@ SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 _settings = load_json(SETTINGS_FILE, {})
 VERIFICATION = set(int(x) for x in _settings.get("verification", []))
 TALK_ENABLED = set(int(x) for x in _settings.get("talk", []))
+TALK_TEST = set(int(x) for x in _settings.get("talk_test", []))
 LOCKDOWNS = {int(k): v for k, v in _settings.get("lockdowns", {}).items()}
 
 
@@ -2951,6 +2952,7 @@ def save_settings():
         {
             "verification": list(VERIFICATION),
             "talk": list(TALK_ENABLED),
+            "talk_test": list(TALK_TEST),
             "lockdowns": {str(k): v for k, v in LOCKDOWNS.items()},
         },
     )
@@ -4297,17 +4299,78 @@ async def faq_reply(message: discord.Message):
 
 
 # ---------- Talking in tickets (/talk) ----------
-TALK_COOLDOWN = {}   # channel id -> last time I answered
-TALK_FALLBACK = {}   # channel id -> last time I said "staff will answer that"
-STAFF_SPOKE = {}     # channel id -> last time staff typed there
+TALK_COOLDOWN = {}        # channel id -> last time I answered on my own
+TALK_USER_COOLDOWN = {}   # (channel id, user id) -> last time I answered someone talking to me
+TALK_FALLBACK = {}        # channel id -> last time I said "staff will answer that"
+STAFF_SPOKE = {}          # channel id -> last time staff typed there
+STAFF_PINGED = {}         # channel id -> last time I pinged staff
+RECENT_REPLIES = {}       # channel id -> the last replies I used, so I don't repeat myself
 TALK_MODEL = os.getenv("TALK_MODEL", "gpt-4o-mini")
+
+
+def pick(options: list, channel_id: int = 0) -> str:
+    """A random reply, skipping ones I used recently in this channel."""
+    recent = RECENT_REPLIES.setdefault(channel_id, deque(maxlen=14))
+    fresh = [o for o in options if o not in recent] or options
+    choice = random.choice(fresh)
+    recent.append(choice)
+    return choice
+
 
 THANKS_RE = re.compile(
     r"\b(thanks?|thank\s*you|thank\s*u|thx|tysm|tyvm|ty|appreciate\s+(it|you|that)|cheers)\b", re.I
 )
 BYE_RE = re.compile(r"\b(bye|goodbye|cya|see\s*ya|gtg|g2g|got\s*to\s*go|gotta\s*go|ttyl)\b", re.I)
 GREET_RE = re.compile(r"^(hi+|hello+|hey+|heya|hiya|yo+|sup|hola|wassup|what'?s\s*up)\b[\s!.,?]*\w{0,12}[\s!.,?]*$", re.I)
-HOWAREYOU_RE = re.compile(r"\b(how\s*are\s*(you|u)|how'?s\s*it\s*going|hows\s*your\s*day)\b", re.I)
+HOWAREYOU_RE = re.compile(
+    r"\b(how\s*(are|r)\s*(you|u|ya)|how'?s\s*it\s*going|hows\s*your\s*day|how\s*you\s*doing|how\s*have\s*you\s*been)\b", re.I
+)
+MAKER_RE = re.compile(
+    r"\bwho\s+(made|created|built|coded|programmed|developed|makes|owns|runs|invented|designed)\s+(you|u|ya|this\s*bot|the\s*bot|this)\b"
+    r"|\bwho'?s\s+(your|ur)\s+(owner|creator|maker|dev|developer|boss|master)\b"
+    r"|\bwho\s+(is|are)\s+(your|ur)\s+(creator|owner|dev|developer|maker)\b"
+    r"|\bwho\s+is\s+behind\s+(you|this)\b|\bwho\s+(made|created|built)\s+it\b",
+    re.I,
+)
+ISBOT_RE = re.compile(
+    r"\bare\s+(you|u|ya)\s+(a\s+|an\s+)?(bot|robot|human|real|person|ai|real\s+person|chatgpt|gpt|npc)\b"
+    r"|\bis\s+this\s+(a\s+)?(bot|ai|human|real\s+person)\b"
+    r"|\bam\s+i\s+(talking|speaking|chatting)\s+(to|with)\s+(a\s+)?(bot|human|person|ai)\b"
+    r"|\b(you|u)\s+(a\s+)?(bot|robot)\s*\?",
+    re.I,
+)
+WHOAMI_RE = re.compile(
+    r"\bwho\s+(are|r)\s+(you|u|ya)\b|\bwhat'?s\s+(your|ur)\s+name\b|\bwhat\s+(are|r)\s+(you|u)\b"
+    r"|\bwhat\s+(do|can)\s+(you|u)\s+do\b|\bwhat'?s\s+(your|ur)\s+(job|purpose)\b|\bwhat\s+is\s+your\s+name\b"
+    r"|\bwhy\s+are\s+you\s+here\b|\bintroduce\s+yourself\b",
+    re.I,
+)
+HUMAN_RE = re.compile(
+    r"\b(talk|speak|chat)\s+(to|with)\s+(a\s+|an\s+|the\s+)?(human|person|staff|someone|owner|admin|mod|moderator|real)\b"
+    r"|\b(get|call|bring|fetch|ping)\s+(me\s+)?(a\s+|an\s+|the\s+)?(staff|human|owner|admin|mod|moderator|someone real)\b"
+    r"|\bneed\s+(a\s+)?(staff|human|owner|admin|mod)\b|\bwhere\s+is\s+(the\s+)?(staff|owner|admin)\b",
+    re.I,
+)
+COMPLIMENT_RE = re.compile(
+    r"\b(good\s+bot|nice\s+bot|best\s+bot|love\s+(you|u)|(you'?re|youre|ur|u\s+r|you\s+are)\s+(so\s+)?(cool|great|smart|awesome|helpful|funny|the\s+best|amazing|goated|a\s+legend))\b",
+    re.I,
+)
+INSULT_RE = re.compile(
+    r"\b(bad\s+bot|stupid\s+bot|dumb\s+bot|trash\s+bot|worst\s+bot|you\s+suck|ur\s+dumb|useless|(you'?re|youre|ur|you\s+are)\s+(so\s+)?(dumb|stupid|trash|useless|garbage|bad))\b",
+    re.I,
+)
+JOKE_RE = re.compile(r"\b(tell\s+(me\s+)?a\s+joke|got\s+any\s+jokes|say\s+something\s+funny|make\s+me\s+laugh)\b", re.I)
+SELL_RE = re.compile(
+    r"\bwhat\s+(do|can|are)\s+(you|u|ya)\s+(sell|selling|offer|have)\b|\bwhat\s+(can|do)\s+i\s+(buy|get)\b"
+    r"|\bwhat('?s|\s+is)\s+(for\s+sale|on\s+offer|available)\b|\b(menu|products|catalog|catalogue)\b"
+    r"|\bwhat\s+accounts\b|\bwhat\s+do\s+you\s+guys\s+(sell|have|offer)\b",
+    re.I,
+)
+PRICE_RE = re.compile(
+    r"\b(prices?|pricing|price\s*list|costs?|rates?|how\s+much(?!\s+(time|longer|long))|what\s+do\s+(you|u)\s+charge|"
+    r"how\s+many\s+(dollars|bucks)|what'?s\s+the\s+damage)\b",
+    re.I,
+)
 
 THANKS_REPLIES = [
     "No problem 🙌",
@@ -4322,6 +4385,8 @@ THANKS_REPLIES = [
     "Don't mention it!",
     "Happy to help, enjoy!",
     "You got it 👍",
+    "Np! Let me know if you need anything else.",
+    "My pleasure 😄",
 ]
 BYE_REPLIES = [
     "Later! Come back anytime.",
@@ -4331,6 +4396,7 @@ BYE_REPLIES = [
     "Catch you later!",
     "Bye! Thanks for stopping by.",
     "Alright, take it easy!",
+    "Cya! Enjoy 👋",
 ]
 GREET_REPLIES = [
     "Hey! What do you need?",
@@ -4340,12 +4406,72 @@ GREET_REPLIES = [
     "Hey there 👋 what are you looking for?",
     "Hi, welcome! What do you need today?",
     "What's up! Tell us what you're after.",
+    "Heyy, what can I help you with?",
 ]
 HOWAREYOU_REPLIES = [
-    "Doing good, thanks for asking! What can we help with?",
-    "All good over here 😄 what do you need?",
+    "Doing good, thanks for asking! What can I help with?",
+    "All good over here 😄 how about you? What do you need?",
     "Can't complain! What are you looking for?",
-    "Great, thanks! How can we help you?",
+    "Great, thanks! How can I help you?",
+    "Pretty good, just hanging out in tickets. You? What do you need?",
+    "Doing great 🙌 what brings you in?",
+    "Good good! How's your day going? Anything I can help with?",
+]
+MAKER_REPLIES = [
+    "The wocks shop owner set me up to help out in tickets 🙂",
+    "I was built for wocks shop by the owner. My job is helping out in tickets.",
+    "The shop owner made me, so I can answer questions while staff is busy.",
+    "The owner of wocks shop put me together to help customers out.",
+    "Shop owner's work! I answer questions in tickets when staff isn't around.",
+    "The wocks shop owner made me. I help with the quick stuff and staff handles the rest.",
+]
+WHOAMI_REPLIES = [
+    "I'm the wocks shop helper bot. I answer questions in tickets, like prices, how buying works and what's included. Staff handles the rest.",
+    "Just the shop's helper bot 👋 Ask me about prices, delivery or how ordering works.",
+    "I'm the helper bot for wocks shop. I can tell you what we sell, what it costs and how to get it.",
+    "The shop's helper bot! I chat with people in tickets and answer the common questions while staff is busy.",
+    "I'm wocks shop's bot. Ask me anything about the accounts, prices or how to order.",
+]
+ISBOT_REPLIES = [
+    "Yep, I'm a bot, not a person. Real staff will jump in for payment and delivery.",
+    "I'm a bot 🤖 the shop's helper. Staff are real people and they take over for anything with your order.",
+    "Yeah, a bot. I handle the quick questions and staff handles payments and deliveries.",
+    "Bot here! Real staff are around too, they'll step in when it's time to pay.",
+    "I'm the shop's helper bot, not a human. If you want a real person just say so and I'll get staff.",
+]
+HUMAN_REPLIES = [
+    "On it, getting {staff} for you.",
+    "Got you, calling {staff} in now.",
+    "Sure thing, {staff} will be with you shortly.",
+    "No problem, pinging {staff} for you.",
+    "Alright, grabbing {staff}. Hang tight!",
+]
+COMPLIMENT_REPLIES = [
+    "Aw thanks, that's nice of you 😄",
+    "Appreciate it! Glad I could help.",
+    "Thank you, you're too kind 🙌",
+    "Haha thanks! That made my day.",
+    "You're awesome too!",
+]
+INSULT_REPLIES = [
+    "Ouch 😅 sorry about that. What can I do better?",
+    "My bad! Tell me what you need and I'll try again, or I can grab staff.",
+    "Fair enough, I'm still learning. Want me to get a real person?",
+    "Sorry if I wasn't helpful. Say the word and staff will take over.",
+]
+JOKE_REPLIES = [
+    "Why did the Animemon cross the road? To get to the maxed account on the other side 😄",
+    "Why don't ghosts get banned? Because they're always out of reach 👻",
+    "I told my account I'd never leave it. Now it's maxed out on commitment.",
+    "What do you call an Animemon with no level? Unmaxed potential.",
+    "Gojo walks into a bar. The bartender says 'what's your poison?' He says 'I'm good, I'm the strongest'.",
+]
+PING_REPLIES = [
+    "Yeah? What's up?",
+    "I'm here 👋 what do you need?",
+    "Yep, what can I do for you?",
+    "Hey! Ask away.",
+    "Right here, what's up?",
 ]
 FALLBACK_REPLIES = [
     "Good question. Staff will get you an answer as soon as they're on.",
@@ -4353,27 +4479,152 @@ FALLBACK_REPLIES = [
     "Let me grab a staff member for that, they'll reply here soon.",
     "That's one for staff, they'll answer you here as soon as they can.",
     "I don't wanna guess on that. Staff will get back to you here.",
+    "Hmm, I don't know that one for sure. Staff will answer you here.",
+]
+ADDRESSED_FALLBACK = [
+    "Hmm, not sure about that one 😅 I can help with prices, how buying works, what's included and delivery.",
+    "I don't have a good answer for that. Ask me about prices, ordering or delivery, or I can get staff.",
+    "Not totally sure what you mean. I know the shop stuff best: prices, what's included, how to buy.",
+    "That one's past me, sorry! Want me to get a staff member?",
 ]
 
 
 def is_question(t: str) -> bool:
     return "?" in t or bool(re.match(
-        r"^(how|where|what|when|can|could|do|does|is|are|will|who|which|why|should|would)\b", t
+        r"^(how|where|what|when|can|could|do|does|is|are|will|who|which|why|should|would|whats|what's)\b", t
     ))
 
 
-def talk_answer(text: str, guild: discord.Guild) -> Optional[str]:
+def product_in(text: str) -> Optional[str]:
+    """Which of the shop's products a message is talking about, if any."""
+    t = text.lower()
+    for name in PRODUCTS:
+        first = name.split()[0].lower()
+        if re.search(r"\b" + re.escape(first[:3]), t):
+            return name
+    return None
+
+
+def price_reply(text: str, channel_id: int = 0) -> str:
+    name = product_in(text)
+    if name:
+        price, desc = PRODUCTS[name]
+        if not any(ch.isdigit() for ch in price):
+            return pick([
+                f"**{name}** is quoted by staff. Tell them what you want and they'll give you a price.",
+                f"For the {name} staff works out the price with you, so say what you're after right here.",
+                f"{name} pricing depends on what you want, staff will give you a number in this ticket.",
+            ], channel_id)
+        return pick([
+            f"**{name}** is **{price}**.",
+            f"The {name} is **{price}** ({desc[0].lower() + desc[1:]}).",
+            f"{name}? That's **{price}**.",
+            f"You can get the {name} for **{price}**.",
+            f"**{price}** for the {name}. Want one?",
+        ], channel_id)
+    lines = [f"• **{n}**: {p}" for n, (p, _) in PRODUCTS.items()]
+    intro = pick(["Here's what we've got:", "Prices right now:", "Here's the list:", "This is what we offer:",
+                  "Our prices:", "Here's the rundown:"], channel_id)
+    outro = pick(["Tell us which one you want.", "Let us know which one you're after.", "Which one are you thinking?",
+                  "Want one of those?", "Just say which one and staff will take it from there."], channel_id)
+    return intro + "\n" + "\n".join(lines) + "\n" + outro
+
+
+def sell_reply(channel_id: int = 0) -> str:
+    lines = [f"• **{n}** ({p}): {d}" for n, (p, d) in PRODUCTS.items()]
+    intro = pick(["We sell Animemon accounts:", "Here's what we've got:", "We've got these:",
+                  "Animemon accounts, in a few flavors:"], channel_id)
+    outro = pick(["Most accounts come loaded with:", "Usually you'll find these on them:", "Popular ones on most accounts:"],
+                 channel_id)
+    return intro + "\n" + "\n".join(lines) + "\n" + outro + "\n" + showcase_lines()
+
+
+def quick_reply(text: str, channel_id: int = 0) -> Optional[str]:
+    """Answers that don't need the AI, so they're instant and always right. Wording is random."""
+    t = text.strip()
+    low = t.lower()
+    if HUMAN_RE.search(low):
+        return pick(HUMAN_REPLIES, channel_id)
+    if THANKS_RE.search(low) and len(low) <= 80 and not is_question(low):
+        return pick(THANKS_REPLIES, channel_id)
+    if BYE_RE.search(low) and len(low) <= 60:
+        return pick(BYE_REPLIES, channel_id)
+    if GREET_RE.match(low):
+        return pick(GREET_REPLIES, channel_id)
+    if HOWAREYOU_RE.search(low) and len(low) <= 90:
+        return pick(HOWAREYOU_REPLIES, channel_id)
+    if MAKER_RE.search(low):
+        return pick(MAKER_REPLIES, channel_id)
+    if ISBOT_RE.search(low):
+        return pick(ISBOT_REPLIES, channel_id)
+    if WHOAMI_RE.search(low):
+        return pick(WHOAMI_REPLIES, channel_id)
+    if COMPLIMENT_RE.search(low) and len(low) <= 80:
+        return pick(COMPLIMENT_REPLIES, channel_id)
+    if INSULT_RE.search(low) and len(low) <= 80:
+        return pick(INSULT_REPLIES, channel_id)
+    if JOKE_RE.search(low):
+        return pick(JOKE_REPLIES, channel_id)
+    if SELL_RE.search(low):
+        return sell_reply(channel_id)
+    if PRICE_RE.search(low) and not re.search(r"\b(how\s+much\s+(time|longer)|rate\s+(you|this))\b", low):
+        return price_reply(low, channel_id)
+    return None
+
+
+def talk_answer(text: str, guild: discord.Guild, channel_id: int = 0) -> Optional[str]:
     """Rule based answers (used when there's no AI key or the AI fails). Wording is random each time."""
     t = text.lower().strip()
     if not t or len(t) > 500:
         return None
     q = is_question(t)
-    r = random.choice
+    r = lambda options: pick(options, channel_id)
 
     def ch(suffix, fallback):
         c = find_channel(guild, suffix)
         return c.mention if c else fallback
 
+    if re.search(r"\b(how|where)\b.*\b(buy|order|purchase|get (one|a|an|started))\b|"
+                 r"\b(i|we)\s*(want|wanna|would like|need)\s*(to\s*)?(buy|order|purchase|get)\b|\bready to (buy|order|pay)\b", t):
+        name = product_in(t)
+        if name and any(c.isdigit() for c in PRODUCTS[name][0]):
+            return r([
+                f"Nice, the **{name}** is {PRODUCTS[name][0]}. Say you're ready and staff will tell you how to pay right here.",
+                f"Sweet! **{name}** is {PRODUCTS[name][0]}. Staff will walk you through paying in this ticket.",
+                f"Got it, **{name}** ({PRODUCTS[name][0]}). Staff will tell you how to pay in here, won't be long.",
+            ])
+        return r([
+            "Easy. Tell us which one you want (**Maxed Account**, **Specific Animemon Account** or **Custom Order**) "
+            "and staff will walk you through paying in here.",
+            "Just say which one you're after, **Maxed**, **Specific Animemon** or **Custom**, and staff handles the "
+            "payment with you in this ticket.",
+            "Pick what you want (**Maxed Account**, **Specific Animemon Account** or **Custom Order**), tell us "
+            "here and staff will tell you how to pay.",
+        ])
+    if re.search(r"\b(restock|restocks|re-?stocking|sold out|out of stock|back in stock|more stock)\b", t):
+        rs, roles = ch("restocks", "the restocks channel"), ch("roles", "the roles channel")
+        return r([
+            f"Restocks get announced in {rs}. Grab the **Restock Pings** role in {roles} to get pinged the second it happens.",
+            f"Keep an eye on {rs}, that's where restocks are posted. You can get pinged for them with **Restock Pings** in {roles}.",
+            f"We post restocks in {rs}. If you want a ping, pick up **Restock Pings** in {roles}.",
+        ])
+    if re.search(r"\bwhat('?s| is| are)\s+animemon\b", t):
+        return r([
+            "Animemon is the game these accounts are for. They come stocked with strong ones, like:\n" + showcase_lines(),
+            "These are Animemon accounts, loaded with stuff like:\n" + showcase_lines(),
+        ])
+    if re.search(r"\b(will|can|could|might|gonna)\b.*\b(get|be)\b.*\bbann?ed\b|\bban\s+(risk|wave)\b|\bis it safe\b", t):
+        return r([
+            "I can't promise anything about the game's own rules, so use any account at your own risk. "
+            "Staff can tell you more about how it's gone for other buyers.",
+            "I don't wanna promise something I can't control. Staff can tell you how it's been for other customers, "
+            "and you can check the vouches too.",
+        ])
+    if re.search(r"\b(change|reset|update|link)\b.*\b(password|email|username|pass)\b", t):
+        return r([
+            "Staff can tell you what you're able to change on the account. Ask here and they'll answer.",
+            "Good question for staff, they'll let you know what you can change once they're in the ticket.",
+        ])
     if re.search(r"\b(dms?|direct messages?)\b.*\b(closed|off|disabled|blocked|not working|can'?t)\b"
                  r"|\b(can'?t|cannot|couldn'?t|didn'?t|did not|not)\b.*\b(dm|dms|receive|get)\b.*\b(dm|dms|message)\b", t):
         return r([
@@ -4400,11 +4651,8 @@ def talk_answer(text: str, guild: discord.Guild) -> Optional[str]:
             "or just say it here and staff will check.",
             "Got a giveaway win or a free account from the owner? Pick it in the menu above or tell staff here.",
         ])
-    if q and re.search(r"\b(how much|price|prices|pricing|cost|costs|how many (dollars|bucks))\b", t):
-        lines = [f"• **{name}**: {price}" for name, (price, _) in PRODUCTS.items()]
-        intro = r(["Here's what we've got:", "Prices right now:", "Here's the list:", "This is what we offer:"])
-        outro = r(["Tell us which one you want.", "Let us know which one you're after.", "Which one are you thinking?"])
-        return intro + "\n" + "\n".join(lines) + "\n" + outro
+    if PRICE_RE.search(t):
+        return price_reply(t, channel_id)
     if re.search(r"\b(discount|cheaper|lower the price|bulk|deal|bundle)\b", t):
         return r([
             "Staff decides on deals, so tell them what you're looking for here and they'll let you know.",
@@ -4417,7 +4665,7 @@ def talk_answer(text: str, guild: discord.Guild) -> Optional[str]:
             "Payment's sorted with staff in this ticket, they'll tell you how as soon as they're on.",
             "Staff will tell you exactly how to pay in here. Won't be long.",
         ])
-    if q and re.search(r"\b(how long|how fast|how soon|when (will|do|can) (i|we)|when do i get|wait)\b", t):
+    if q and re.search(r"\b(how long|how much (time|longer)|how fast|how soon|when (will|do|can) (i|we)|when do i get|wait)\b", t):
         return r([
             "Once staff confirms your payment, the account gets sent to your DMs. Keep your DMs open "
             "so it can reach you.",
@@ -4499,7 +4747,8 @@ def talk_system_prompt(guild: discord.Guild) -> str:
         "and once staff confirms payment the account is sent to the customer's DMs (they must keep DMs open).\n"
         "- All sales are final unless staff says otherwise.\n"
         "- Giveaways happen in the giveaways channel. Free accounts from the owner go through the ticket menu.\n"
-        "- Vouches from other buyers are in the vouches channel.\n\n"
+        "- Vouches from other buyers are in the vouches channel.\n"
+        "- You are the wocks shop helper bot. The shop owner set you up. If someone asks if you're a bot, say yes.\n\n"
         "HARD RULES: never invent prices, stock numbers, discounts, refunds, payment methods or delivery "
         "promises. For payment, deals, refunds, stock checks, account problems or anything about a specific "
         "order, say staff will handle it. Never ask for or share passwords or logins. No links. Never ping "
@@ -4548,7 +4797,7 @@ async def ai_reply(message: discord.Message) -> Optional[str]:
                 json=body,
             ) as resp:
                 if resp.status != 200:
-                    print("Talk AI failed:", resp.status)
+                    print("Talk AI failed:", resp.status, (await resp.text())[:200])
                     return None
                 data = await resp.json()
         text = (data["choices"][0]["message"]["content"] or "").strip()
@@ -4560,80 +4809,129 @@ async def ai_reply(message: discord.Message) -> Optional[str]:
     return re.sub(r"@(everyone|here)", "@\u200b\\1", text)
 
 
-async def talk_reply(message: discord.Message):
-    channel = message.channel
-    now = time.monotonic()
-    member = message.author
+async def talk_reply(message: discord.Message, in_ticket: bool, addressed: bool) -> bool:
+    """Answers a message. Returns True if I replied."""
+    guild, channel, member = message.guild, message.channel, message.author
     if not isinstance(member, discord.Member):
-        return
+        return False
+    now = time.monotonic()
+    testing = guild.id in TALK_TEST
+
     if is_exempt(member):
-        STAFF_SPOKE[channel.id] = now
-        return
-    if now - STAFF_SPOKE.get(channel.id, -999) < 45:
-        return  # staff is already talking to them
-    if now - TALK_COOLDOWN.get(channel.id, -999) < 6:
-        return
+        # staff and admins are ignored unless they talk to me directly or test mode is on
+        if not (addressed or testing):
+            if in_ticket:
+                STAFF_SPOKE[channel.id] = now
+            return False
+    elif not addressed and now - STAFF_SPOKE.get(channel.id, -999) < 45:
+        return False  # staff is already talking to them
+
+    if addressed:
+        if now - TALK_USER_COOLDOWN.get((channel.id, member.id), -999) < 3:
+            return False
+    elif now - TALK_COOLDOWN.get(channel.id, -999) < 4:
+        return False
 
     text = normalize(message.content or "").strip()
-    if not text or text.startswith(("/", "!")) or len(text) > 500:
-        return
+    text = re.sub(r"<@[!&]?\d+>", "", text)
+    text = re.sub(r"^\s*(hey\s+|yo\s+|hi\s+|hello\s+)?(bot|wocks(\s*bot|\s*helper)?|helper)\b[\s,:!]*", "", text, flags=re.I)
+    text = text.strip()
+    if text.startswith(("/", "!")) or len(text) > 500:
+        return False
 
     reply = None
-    if THANKS_RE.search(text) and len(text) <= 80 and not is_question(text):
-        reply = random.choice(THANKS_REPLIES)
-    elif BYE_RE.search(text) and len(text) <= 60:
-        reply = random.choice(BYE_REPLIES)
-    elif GREET_RE.match(text):
-        reply = random.choice(GREET_REPLIES)
-    elif HOWAREYOU_RE.search(text) and len(text) <= 80:
-        reply = random.choice(HOWAREYOU_REPLIES)
+    if not text:
+        if not addressed:
+            return False
+        reply = pick(PING_REPLIES, channel.id)
     else:
+        reply = quick_reply(text, channel.id)
+    if reply is None and text:
         ai = await ai_reply(message)
         if ai is not None:
             reply = ai or None  # '' means the AI decided to stay quiet
         else:
-            reply = talk_answer(text, message.guild)
-            if reply is None and is_question(text) and len(text) > 12:
-                if now - TALK_FALLBACK.get(channel.id, -999) > 120:
+            reply = talk_answer(text, guild, channel.id)
+            if reply is None and is_question(text.lower()) and len(text) > 3:
+                if addressed:
+                    reply = pick(ADDRESSED_FALLBACK, channel.id)
+                elif now - TALK_FALLBACK.get(channel.id, -999) > 120:
                     TALK_FALLBACK[channel.id] = now
-                    reply = random.choice(FALLBACK_REPLIES)
+                    reply = pick(FALLBACK_REPLIES, channel.id)
     if reply is None:
-        return
+        return False
+
+    mentions = discord.AllowedMentions.none()
+    if "{staff}" in reply:
+        staff = discord.utils.get(guild.roles, name=STAFF_ROLE)
+        if staff and now - STAFF_PINGED.get(channel.id, -999) > 300:
+            STAFF_PINGED[channel.id] = now
+            reply = reply.replace("{staff}", staff.mention)
+            mentions = discord.AllowedMentions(roles=[staff])
+        else:
+            reply = reply.replace("{staff}", "staff")
 
     TALK_COOLDOWN[channel.id] = time.monotonic()
+    TALK_USER_COOLDOWN[(channel.id, member.id)] = time.monotonic()
     try:
         async with channel.typing():
             await asyncio.sleep(random.uniform(0.8, 1.8))
-        await message.reply(
-            reply[:1900], mention_author=False, allowed_mentions=discord.AllowedMentions.none()
-        )
+        await message.reply(reply[:1900], mention_author=False, allowed_mentions=mentions)
     except discord.HTTPException:
-        pass
+        return False
+    return True
 
 
-@bot.tree.command(name="talk", description="Turn on the smart ticket helper that answers questions and chats")
-@app_commands.describe(enabled="True to turn it on, false to turn it off")
+@bot.tree.command(name="talk", description="Turn on the smart helper that answers questions and chats")
+@app_commands.describe(
+    enabled="True to turn it on, false to turn it off",
+    test_mode="Also answer staff and admins, so you can try it out yourself",
+)
 @staff_only()
-async def talk(interaction: discord.Interaction, enabled: bool = True):
+async def talk(interaction: discord.Interaction, enabled: bool = True, test_mode: bool = False):
     guild = interaction.guild
     if enabled:
         TALK_ENABLED.add(guild.id)
+        if test_mode:
+            TALK_TEST.add(guild.id)
+        else:
+            TALK_TEST.discard(guild.id)
         save_settings()
         mode = (
             "Smart AI replies are on."
             if os.getenv("OPENAI_API_KEY")
             else "Smart AI replies are off, add the OPENAI_API_KEY variable on your host to turn them on. "
-                 "Until then I use my built in answers."
+                 "Until then I use my built in answers (prices, who made me, how buying works and more)."
+        )
+        test = (
+            "\nTest mode is on, so I answer you too even though you're staff."
+            if test_mode
+            else "\nI ignore staff and admins unless they ping me or reply to me. "
+                 "To try me out, ping me anywhere (like `@bot who made you`) or run `/talk` with test_mode on."
         )
         await interaction.response.send_message(
-            "💬 Talking is on. In tickets I'll answer questions (shop stuff or anything else), reply to "
-            f"thanks and hellos, and stay quiet while staff is talking.\n{mode}",
+            "💬 Talking is on. In tickets I answer customers' questions, say you're welcome to thanks and "
+            "stay quiet while staff is talking. In other channels I only answer when someone pings me or "
+            f"replies to me.\n{mode}{test}",
             ephemeral=True,
         )
     else:
         TALK_ENABLED.discard(guild.id)
+        TALK_TEST.discard(guild.id)
         save_settings()
-        await interaction.response.send_message("Okay, I'll stay quiet in tickets.", ephemeral=True)
+        await interaction.response.send_message("Okay, I'll stay quiet.", ephemeral=True)
+
+
+def is_addressed(message: discord.Message) -> bool:
+    """True if someone is talking to me: a ping, a reply to one of my messages, or 'bot, ...'."""
+    if bot.user in message.mentions:
+        return True
+    ref = message.reference
+    if ref is not None and isinstance(ref.resolved, discord.Message) and ref.resolved.author.id == bot.user.id:
+        return True
+    return bool(re.match(
+        r"^\s*(hey\s+|yo\s+|hi\s+|hello\s+)?(bot|wocks(\s*bot|\s*helper)?|helper)\b[\s,:!]", message.content or "", re.I
+    ))
 
 
 @bot.event
@@ -4642,9 +4940,12 @@ async def on_message(message: discord.Message):
         return
     if await security_check(message):
         return
-    if looks_like_ticket(message.channel):
-        if message.guild.id in TALK_ENABLED:
-            await talk_reply(message)
+    in_ticket = looks_like_ticket(message.channel)
+    if message.guild.id in TALK_ENABLED:
+        addressed = is_addressed(message)
+        if (in_ticket or addressed) and await talk_reply(message, in_ticket, addressed):
+            return
+    if in_ticket:
         return
     await faq_reply(message)
 
