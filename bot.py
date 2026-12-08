@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import base64
 import hashlib
@@ -948,6 +949,14 @@ async def post_panels(guild: discord.Guild, emojis: dict):
         value=f"Free accounts drop in\n{m('giveaways')}.",
         inline=True,
     )
+    welcome.add_field(
+        name=f"{e('wocksgem')} Free accounts",
+        value=(
+            "The owner gives free accounts away himself and runs giveaways. "
+            f"Open a ticket in {m('create-ticket')} to see more."
+        ),
+        inline=False,
+    )
 
     # ----- Rules -----
     rule_list = [
@@ -996,6 +1005,14 @@ async def post_panels(guild: discord.Guild, emojis: dict):
     info.add_field(
         name=f"{e('wocksdm')} How you get it",
         value="Once your payment's confirmed, the account lands in your DMs.",
+        inline=False,
+    )
+    info.add_field(
+        name=f"{e('wocksgiveaway')} Free accounts",
+        value=(
+            "The owner gives free accounts away himself and runs giveaways in "
+            f"{m('giveaways')}. Open a ticket in {m('create-ticket')} to see more."
+        ),
         inline=False,
     )
 
@@ -1109,7 +1126,10 @@ async def post_panels(guild: discord.Guild, emojis: dict):
     )
     faq.add_field(
         name=f"{q} Are there free giveaways?",
-        value=f"Yep, keep an eye on {m('giveaways')}.",
+        value=(
+            f"Yep! The owner gives free accounts away himself and runs giveaways in {m('giveaways')}. "
+            f"Open a ticket in {m('create-ticket')} to see more."
+        ),
         inline=False,
     )
 
@@ -2429,11 +2449,11 @@ async def image_flag(url: str) -> Optional[str]:
                 json=body,
             ) as resp:
                 if resp.status != 200:
-                    print("Image scan failed:", resp.status, await resp.text())
+                    print("Image scan failed:", resp.status)
                     return None
                 data = await resp.json()
     except Exception as e:
-        print("Image scan error:", e)
+        print("Image scan error:", type(e).__name__)
         return None
     cats = data["results"][0]["categories"]
     if cats.get("sexual"):
@@ -4511,12 +4531,12 @@ async def ai_reply(message: discord.Message) -> Optional[str]:
                 json=body,
             ) as resp:
                 if resp.status != 200:
-                    print("Talk AI failed:", resp.status, await resp.text())
+                    print("Talk AI failed:", resp.status)
                     return None
                 data = await resp.json()
         text = (data["choices"][0]["message"]["content"] or "").strip()
     except Exception as e:
-        print("Talk AI error:", e)
+        print("Talk AI error:", type(e).__name__)
         return None
     if not text or text.upper().startswith("SKIP"):
         return ""
@@ -4618,9 +4638,10 @@ REACTION_FILE = os.path.join(BASE_DIR, "reaction_roles.json")
 # Bump this whenever the emoji art changes, servers then get the new images.
 # (5 = new orb-style icon set + Sukuna, Mahoraga, Gojo and Garou emoji)
 # (6 = the orb, Sukuna, Gojo, Mahoraga and Garou are spinning GIFs now)
-EMOJI_VERSION = 6
-# These ones are animated (spinning). Their art in EMOJI_DATA is a GIF.
-ANIMATED_EMOJI = {"wocksorb", "wockssukuna", "wocksgojo", "wocksmahoraga", "wocksgarou"}
+# (7 = back to normal static emoji, no more spinning)
+EMOJI_VERSION = 7
+# Emoji in this set spin. It's empty now, so /update swaps the spinning ones back to static.
+ANIMATED_EMOJI = set()
 EMOJI_STATE_FILE = os.path.join(BASE_DIR, "emoji_state.json")
 
 ROLE_OPTIONS = [
@@ -4655,7 +4676,7 @@ async def replace_emoji(guild: discord.Guild, existing: discord.Emoji, name: str
     """Swaps an emoji for new art. The new one is made first, so if it fails the old one stays."""
     try:
         fresh = await guild.create_custom_emoji(
-            name=f"{name}_new", image=base64.b64decode(data), reason="wocks shop emoji update"
+            name=f"{name}_new", image=emoji_image(name, data), reason="wocks shop emoji update"
         )
     except discord.HTTPException as e:
         print(f"Couldn't replace emoji {name}: {e}")
@@ -4698,7 +4719,7 @@ async def install_emojis(guild: discord.Guild) -> dict:
             continue
         try:
             result[name] = await guild.create_custom_emoji(
-                name=name, image=base64.b64decode(data), reason="wocks shop emoji"
+                name=name, image=emoji_image(name, data), reason="wocks shop emoji"
             )
             hashes[name] = digest
         except discord.HTTPException as e:
@@ -4909,4 +4930,40 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     await handle_reaction_role(payload, add=False)
 
 
-# ---------- Emoji art (pixel-art PNGs, base64). Keep this at the bottom. ----------
+# ---------- Emoji art ----------
+# The emoji images live in emoji_data.py (next to this file). It can be your old bot.py renamed,
+# or any file that has an `EMOJI_DATA = { ... }` block in it. It's only read, never run.
+def load_emoji_data() -> dict:
+    path = os.path.join(BASE_DIR, "emoji_data.py")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("EMOJI_DATA = {") + len("EMOJI_DATA = ")
+        end = src.index("\n}", start) + 2
+        return ast.literal_eval(src[start:end])
+    except Exception as e:
+        print("Couldn't load emoji_data.py, using normal emoji instead:", e)
+        return {}
+
+
+def emoji_image(name: str, data: str) -> bytes:
+    """The image to upload. GIF art is turned into a still PNG unless the emoji is meant to spin."""
+    raw = base64.b64decode(data)
+    if name in ANIMATED_EMOJI or not raw.startswith(b"GIF"):
+        return raw
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw))
+        img.seek(0)
+        out = io.BytesIO()
+        img.convert("RGBA").save(out, "PNG")
+        return out.getvalue()
+    except Exception as e:
+        print(f"Couldn't make {name} static (is Pillow in requirements.txt?): {e}")
+        return raw
+
+
+EMOJI_DATA = load_emoji_data()
+
+print(f"Starting wocks shop bot (emoji set v{EMOJI_VERSION})")
+bot.run(TOKEN)
